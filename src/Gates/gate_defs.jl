@@ -25,7 +25,7 @@ function _00_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="_00", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([1 0; 0 0])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1 0; 0 0])
     return _00_Gate(base_gate)
 end
 
@@ -39,7 +39,7 @@ function _11_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="_11", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([0 0; 0 1])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([0 0; 0 1])
     return _11_Gate(base_gate)
 end
 
@@ -52,7 +52,7 @@ function I_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QB
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="I", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([1 0; 0 1])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1 0; 0 1])
     return I_Gate(base_gate)
 end
 
@@ -60,11 +60,11 @@ struct I_Gate_Filler{T<:Int} <: AbstractSingleQubitQuantumGateNonParametric{T}
     qbit_glob_id::T
     shape::SymbolicUtils.ShapeT
     symbol::SymbolicUtils.BasicSymbolicImpl.var"typeof(BasicSymbolicImpl)"{SymbolicUtils.SymReal}
-    matrix_numeric::StaticArrays.SMatrix
+    matrix_numeric::StaticArrays.StaticArrays.SMatrix{2,2,GateMatrixNumericType,4}
     #@insert_fields_AbstractQuantumGate()
     #@constructor_from_mutable_base(I_Gate, mutable_BaseQuantumGate_for_construction)
     #I_Gate_Filler(qbit_glob_id::T) where {T<:Int} = new{T}(qbit_glob_id, SymbolicUtils.ShapeVecT([1:2,1:2]), SymbolicUtils.one_of_vartype(SymbolicUtils.SymReal), [1 0; 0 1])
-    I_Gate_Filler(qbit_glob_id::T) where {T<:Int} = new{T}(qbit_glob_id, SymbolicUtils.ShapeVecT([1:2,1:2]), eval(:(Symbolics.@variables($(Symbol("I"))::Complex{Real})[1])), StaticArrays.SMatrix{2,2}([1 0; 0 1]))
+    I_Gate_Filler(qbit_glob_id::T) where {T<:Int} = new{T}(qbit_glob_id, SymbolicUtils.ShapeVecT([1:2,1:2]), eval(:(Symbolics.@variables($(Symbol("I"))::Complex{Real})[1])), StaticArrays.StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1 0; 0 1]))
 end
 
 Base.show(io::IO, gate::I_Gate_Filler) = begin
@@ -85,7 +85,7 @@ function X_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QB
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="X", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([0 1; 1 0])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([0 1; 1 0])
     return X_Gate(base_gate)
 end
 
@@ -99,7 +99,7 @@ function Y_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QB
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="Y", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([0.0 0.0-1im; 0.0+1im 0.0])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([0.0 0.0-1im; 0.0+1im 0.0])
     return Y_Gate(base_gate)
 end
 
@@ -113,7 +113,7 @@ function Z_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QB
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="Z", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([1 0; 0 -1])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1 0; 0 -1])
     return Z_Gate(base_gate)
 end
 
@@ -123,11 +123,13 @@ struct H_Gate{T<:AbstractBit} <: AbstractSingleQubitQuantumGateNonParametric{T}
     
 end
 
+const HADAMARD_NUMERIC = 1/sqrt(2)*StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1.0 1.0; 1.0 -1.0])
+
 function H_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QBit}, step::Int, is_treat_numeric_only::Bool, _...)
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="H", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = 1/sqrt(2)*StaticArrays.SMatrix{2,2}([1.0 1.0; 1.0 -1.0])
+    base_gate.matrix_numeric =  HADAMARD_NUMERIC
     return H_Gate(base_gate)
 end
 
@@ -141,7 +143,7 @@ function S_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QB
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="S", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([1 0; 0 1im])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1 0; 0 1im])
     return S_Gate(base_gate)
 end
 
@@ -155,7 +157,7 @@ function Sdg_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="Sdg", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([1 0; 0 -1im])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1 0; 0 -1im])
     return Sdg_Gate(base_gate)
 end
 
@@ -169,7 +171,7 @@ function T_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QB
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="T", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([1 0; 0 (1+1im)/sqrt(2)])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1 0; 0 (1+1im)/sqrt(2)])
     return T_Gate(base_gate)
 end
 
@@ -183,7 +185,7 @@ function Tdg_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="Tdg", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2}([1 0; 0 (1-1im)/sqrt(2)])
+    base_gate.matrix_numeric = StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1 0; 0 (1-1im)/sqrt(2)])
     return Tdg_Gate(base_gate)
 end
 
@@ -197,7 +199,7 @@ function SX_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="SX", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
-    base_gate.matrix_numeric = 0.5*StaticArrays.SMatrix{2,2}([1+1im 1-1im; 1-1im 1+1im])
+    base_gate.matrix_numeric = 0.5*StaticArrays.SMatrix{2,2,GateMatrixNumericType}([1+1im 1-1im; 1-1im 1+1im])
     return SX_Gate(base_gate)
 end
 
@@ -217,7 +219,7 @@ function U_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QB
     θ = params["θ"]["sym"]
     ϕ = params["ϕ"]["sym"]
     λ = params["λ"]["sym"]
-    base_gate.matrix_alt = Matrix([cos(θ/2) -exp(1im*λ)*sin(θ/2);
+    base_gate.matrix_alt = StaticArrays.MMatrix{2,2}([cos(θ/2) -exp(1im*λ)*sin(θ/2);
                                    exp(1im*ϕ)*sin(θ/2) exp(1im*(ϕ+λ))*cos(θ/2)])
     base_gate.is_treat_alt_only = is_treat_alt_only
     return U_Gate(base_gate)
@@ -238,8 +240,8 @@ function GP_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
     if !isempty(param_values)
         base_gate.parameters["γ"]["val"] = param_values["γ"]
     end
-    base_gate.matrix_alt = Matrix([exp(1im*γ) 0.0;
-                                   0.0 exp(1im*(γ))])
+    base_gate.matrix_alt = StaticArrays.MMatrix{2,2}([exp(1im*γ) 0.0;
+                                                      0.0 exp(1im*(γ))])
     base_gate.is_treat_alt_only = is_treat_alt_only
     return GP_Gate(base_gate)
 end
@@ -260,8 +262,8 @@ function RX_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
         base_gate.parameters["θ"]["val"] = param_values["θ"]
     end
 
-    base_gate.matrix_alt = Matrix([cos(θ/2) -1im*sin(θ/2);
-                                   -1im*sin(θ/2) cos(θ/2)])
+    base_gate.matrix_alt = StaticArrays.MMatrix{2,2}([cos(θ/2) -1im*sin(θ/2);
+                                                      -1im*sin(θ/2) cos(θ/2)])
     base_gate.is_treat_alt_only = is_treat_alt_only
     return RX_Gate(base_gate)
 end
@@ -281,8 +283,8 @@ function RY_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
     if !isempty(param_values)
         base_gate.parameters["θ"]["val"] = param_values["θ"]
     end
-    base_gate.matrix_alt = Matrix([cos(θ/2) -sin(θ/2);
-                                   sin(θ/2) cos(θ/2)])
+    base_gate.matrix_alt = StaticArrays.MMatrix{2,2}([cos(θ/2) -sin(θ/2);
+                                                      sin(θ/2) cos(θ/2)])
     base_gate.is_treat_alt_only = is_treat_alt_only
     return RY_Gate(base_gate)
 end
@@ -302,8 +304,8 @@ function RZ_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
     if !isempty(param_values)
         base_gate.parameters["θ"]["val"] = param_values["θ"]
     end
-    base_gate.matrix_alt = Matrix([exp(-1im*θ/2) 0.0;
-                                   0.0 exp(1im*θ/2)])
+    base_gate.matrix_alt = StaticArrays.MMatrix{2,2}([exp(-1im*θ/2) 0.0;
+                                                      0.0 exp(1im*θ/2)])
     base_gate.is_treat_alt_only = is_treat_alt_only
     return RZ_Gate(base_gate)
 end
@@ -321,8 +323,8 @@ function RZ_OQ3_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVect
         step=step, num_summands_decomposed=1, parameters = params)
     θ = base_gate.parameters["θ"]["sym"]
 
-    base_gate.matrix_alt = Matrix([cos(θ/2) sin(θ/2);
-                                   sin(θ/2) -cos(θ/2)])
+    base_gate.matrix_alt = StaticArrays.MMatrix{2,2}([cos(θ/2) sin(θ/2);
+                                                      sin(θ/2) -cos(θ/2)])
     base_gate.is_treat_alt_only = is_treat_alt_only
     throw(MethodError("There probably is a typo in the docs of OpenQasm3. Until this is clarified you probably want to use the usual RZ gate instead. See https://github.com/openqasm/openqasm/issues/660"))
     return RZ_OQ3_Gate(base_gate)
@@ -345,8 +347,8 @@ function P_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QB
     #                                0.0 exp(1im*λ)])
     # base_gate.matrix_alt = [1.0 0.0;
     #                                0.0 cos(λ)+1im*sin(λ)]
-    base_gate.matrix_alt = [1.0 0.0;
-                                   0.0 λ] # cannot directly be exp(1im*λ) is not correctly identified by build_function if λ is substituted by another symbolic expression. This has to do with the handling of complex numbers in general and especially in combination with matrices.
+    base_gate.matrix_alt = StaticArrays.MMatrix{2,2}([1.0 0.0;
+                                                      0.0 λ]) # cannot directly be exp(1im*λ) is not correctly identified by build_function if λ is substituted by another symbolic expression. This has to do with the handling of complex numbers in general and especially in combination with matrices.
     base_gate.is_treat_alt_only = is_treat_alt_only
     return P_Gate(base_gate)
 end
@@ -362,7 +364,7 @@ function CX_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
         step=step, num_summands_decomposed=2,
         decomposition_t=GateDecomposition2x2Types(1=>[I_Gate, X_Gate]),
         decomposition_c=GateDecomposition2x2Types(1=>[_00_Gate, _11_Gate]))
-    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4}([1.0 0.0 0.0 0.0;
+    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4,GateMatrixNumericType}([1.0 0.0 0.0 0.0;
                                 0.0 1.0 0.0 0.0;
                                 0.0 0.0 0.0 1.0;
                                 0.0 0.0 1.0 0.0])
@@ -379,7 +381,7 @@ function CY_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="CY", qubits_t=qubits_t, qubits_c=qubits_c,
         step=step, num_summands_decomposed=2)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4}([1.0 0.0 0.0 0.0;
+    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4,GateMatrixNumericType}([1.0 0.0 0.0 0.0;
                                 0.0 1.0 0.0 0.0;
                                 0.0 0.0 0.0 -1im;
                                 0.0 0.0 1im 0.0])
@@ -396,7 +398,7 @@ function CZ_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
     base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only, 
         name_prefix=name_prefix, name_short="CZ", qubits_t=qubits_t, qubits_c=qubits_c,
         step=step, num_summands_decomposed=2)
-    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4}([1.0 0.0 0.0 0.0;
+    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4,GateMatrixNumericType}([1.0 0.0 0.0 0.0;
                                 0.0 1.0 0.0 0.0;
                                 0.0 0.0 1.0 0.0;
                                 0.0 0.0 0.0 -1.0])
@@ -416,7 +418,7 @@ function CP_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
         name_prefix=name_prefix, name_short="CP", qubits_t=qubits_t, qubits_c=qubits_c,
         step=step, num_summands_decomposed=2, parameters = params)
     λ = base_gate.parameters["λ"]["sym"]
-    base_gate.matrix_alt = Matrix([1.0 0.0 0.0 0.0;
+    base_gate.matrix_alt = StaticArrays.MMatrix{4,4}([1.0 0.0 0.0 0.0;
                                    0.0 1.0 0.0 0.0;
                                    0.0 0.0 1.0 0.0;
                                    0.0 0.0 0.0 exp(1im*λ)])
@@ -437,7 +439,7 @@ function CRX_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{
         step=step, num_summands_decomposed=2, parameters = params)
     params = base_gate.parameters
     θ = params["θ"]["sym"]
-    base_gate.matrix_alt = Matrix([1.0 0.0 0.0 0.0;
+    base_gate.matrix_alt = StaticArrays.MMatrix{4,4}([1.0 0.0 0.0 0.0;
                                    0.0 1.0 0.0 0.0;
                                    0.0 0.0 cos(θ/2) -sin(θ/2)*1im;
                                    0.0 0.0 -sin(θ/2)*1im cos(θ/2)])
@@ -458,7 +460,7 @@ function CRY_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{
         step=step, num_summands_decomposed=2, parameters = params)
     params = base_gate.parameters
     θ = params["θ"]["sym"]
-    base_gate.matrix_alt = Matrix([1.0 0.0 0.0 0.0;
+    base_gate.matrix_alt = StaticArrays.MMatrix{4,4}([1.0 0.0 0.0 0.0;
                                    0.0 1.0 0.0 0.0;
                                    0.0 0.0 cos(θ/2) -sin(θ/2);
                                    0.0 0.0 sin(θ/2) cos(θ/2)])
@@ -479,7 +481,7 @@ function CRY_OQ3_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVec
         step=step, num_summands_decomposed=2, parameters = params)
     params = base_gate.parameters
     θ = params["θ"]["sym"]
-    base_gate.matrix_alt = Matrix([1.0 0.0 0.0 0.0;
+    base_gate.matrix_alt = StaticArrays.MMatrix{4,4}([1.0 0.0 0.0 0.0;
                                    0.0 1.0 0.0 0.0;
                                    0.0 0.0 cos(θ/2) -sin(θ/2);
                                    0.0 0.0 sin(θ/2) cos(θ/2)])
@@ -500,7 +502,7 @@ function CRZ_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{
         step=step, num_summands_decomposed=2, parameters = params)
     params = base_gate.parameters
     θ = params["θ"]["sym"]
-    base_gate.matrix_alt = Matrix([1.0 0.0 0.0 0.0;
+    base_gate.matrix_alt = StaticArrays.MMatrix{4,4}([1.0 0.0 0.0 0.0;
                                    0.0 1.0 0.0 0.0;
                                    0.0 0.0 exp(-1im*θ/2) 0.0;
                                    0.0 0.0 0.0 exp(1im*θ/2)])
@@ -519,7 +521,7 @@ function CH_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
         name_prefix=name_prefix, name_short="CH", qubits_t=qubits_t, qubits_c=qubits_c,
         step=step, num_summands_decomposed=2)
     
-    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4}([1.0 0.0 0.0 0.0;
+    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4,GateMatrixNumericType}([1.0 0.0 0.0 0.0;
                                        0.0 1.0 0.0 0.0;
                                        0.0 0.0 1.0 1.0;
                                        0.0 0.0 1.0 -1.0]) / sqrt(2)
@@ -546,7 +548,7 @@ function CU_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{Q
             exp(im*(γ+ϕ))*sin(θ/2) exp(im*(γ+ϕ+λ))*cos(θ/2)]
     #umat = exp(1im*γ)*Matrix([cos(θ/2) -exp(1im*λ)*sin(θ/2);
     #                          exp(1im*ϕ)*sin(θ/2) exp(1im*(ϕ+λ))*cos(θ/2)])
-    base_gate.matrix_alt = Matrix([1.0 0.0 0.0 0.0;
+    base_gate.matrix_alt = StaticArrays.MMatrix{4,4}([1.0 0.0 0.0 0.0;
                                    0.0 1.0 0.0 0.0;
                                    0.0 0.0 umat[1,1] umat[1,2];
                                    0.0 0.0 umat[2,1] umat[2,2]])
@@ -565,9 +567,36 @@ function SWAP_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector
         name_prefix=name_prefix, name_short="SWAP", qubits_t=qubits_t, qubits_c=nothing,
         step=step, num_summands_decomposed=1)
     
-    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4}([1.0 0.0 0.0 0.0;
+    base_gate.matrix_numeric = StaticArrays.SMatrix{4,4,GateMatrixNumericType}([1.0 0.0 0.0 0.0;
                                    0.0 0.0 1.0 0.0;
                                    0.0 1.0 0.0 0.0;
                                    0.0 0.0 0.0 1.0])
     return SWAP_Gate(base_gate)
+end
+
+struct CCX_Gate{T<:AbstractBit} <: AbstractMultiQubitQuantumGateNonParametric{T}
+    @insert_fields_AbstractQuantumGate()
+    @constructor_from_mutable_base(CCX_Gate, mutable_BaseQuantumGate_for_construction)
+
+end
+
+# Toffoli. There is no 2x2 decomposition, so it only works with gate-level trees
+# (Circuits.gcol2tree_chain); gcol2tree2 rejects it.
+function CCX_Gate_for_Circuit(;name_prefix::String="", qubits_t::AbstractVector{QBit}, qubits_c::AbstractVector{QBit}, step::Int, is_treat_numeric_only::Bool=false)
+    (length(qubits_t) == 1 && length(qubits_c) == 2) ||
+        throw(ArgumentError("CCX acts on one target and two controls"))
+    base_gate = mutable_BaseQuantumGate_for_construction(is_treat_numeric_only=is_treat_numeric_only,
+        name_prefix=name_prefix, name_short="CCX", qubits_t=qubits_t, qubits_c=qubits_c,
+        step=step, num_summands_decomposed=1)
+    # Controls are the two most significant bits. The matrix is symmetric in the two
+    # controls, so their order does not matter.
+    base_gate.matrix_numeric = StaticArrays.SMatrix{8,8,GateMatrixNumericType}([1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0;
+                                0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0;
+                                0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0;
+                                0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0;
+                                0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0;
+                                0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0;
+                                0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0;
+                                0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0])
+    return CCX_Gate(base_gate)
 end

@@ -10,7 +10,6 @@ import LinearAlgebra
 import QCSym
 
 
-
 function sample!(o, f, samples)
     for i in axes(o,2)
        o[:,i] = f(@view samples[:,i])[:,1]
@@ -152,7 +151,7 @@ function main(;num_qubits::Int, num_layers::Int, num_samples::Int, cse::Bool, pa
 
     ef = Symbolics.build_function(abcd2, params; cse=cse, parallel=parallel, expression=Val{true}, checkbounds=false, nanmath=false, force_SA=true, convert_oop=false)
 
-    t_code_generation = @timed bf = Symbolics.build_function(abcd2, params; cse=cse, parallel=parallel, expression=Val{false}, checkbounds=false, nanmath=false, force_SA=true, convert_oop=false)
+    t_code_generation = @timed bf = Symbolics.build_function(abcd2, params; cse=cse, parallel=parallel, expression=Val{false}, checkbounds=false, nanmath=false, force_SA=true, convert_oop=false, iip_config=(true, true), postprocess_fbody=ex->println("fbody = ", ex))
 
     t_sampling = @timed sample!(outputs, bf, inputs)
     return Dict("build_exprtree" => t_build_exprtree, "derivative" => t_derivative, "convert_exprtree" => t_convert_exprtree, "code_generation" => t_code_generation, "sampling" => t_sampling,
@@ -160,7 +159,7 @@ function main(;num_qubits::Int, num_layers::Int, num_samples::Int, cse::Bool, pa
     #return ("build_exprtree" => t_build_exprtree, "code_generation" => t_code_generation, "sampling" => t_sampling)
 end
 
-out = main(num_qubits=4, num_layers=5, num_samples=100000, cse=true, parallel=Symbolics.MultithreadedForm())
+out = main(num_qubits=2, num_layers=1, num_samples=100000, cse=true, parallel=Symbolics.MultithreadedForm())
 
 out["convert_exprtree"]
 out["sampling"]
@@ -172,5 +171,96 @@ out["abcd2_init"]
 out["abcd2_deriv"]
 out["build_exprtree"]
 
+@code_warntype out["bf"](rand(length(out["params"])))
 
-Base.code_ircode(out["bf"], collect(map(typeof, out["params"])))
+@code_warntype(Symbolics.RuntimeGeneratedFunctions.generated_callfunc(out["bf"], rand(length(out["params"]))))
+
+BenchmarkTools.@btime out["bf"](rand(length(out["params"])))
+
+cd(pwd() * "/..")
+
+open(pwd() * "/QCSym.jl/output.txt", "w") do io
+    redirect_stdout(io) do
+        println(@code_warntype(Symbolics.RuntimeGeneratedFunctions.generated_callfunc(out["bf"], rand(length(out["params"])))))
+        #println(methods(*))
+    end
+end
+
+
+
+Symbolics.build_function([out["abcd2"]], out["params"]; cse=true, parallel=Symbolics.SerialForm(), expression=Val{false}, checkbounds=false, nanmath=false, force_SA=true, convert_oop=false, iip_config=(true, true))[1](rand(length(out["params"])))
+
+
+
+
+typeof(Symbolics.terms(out["abcd2"])[1].args[2].args[2].args[2].args[2].args[1])
+
+typeof(StaticArrays.MMatrix{2,2, Int64})
+
+SymbolicUtils.Code.function_to_expr_no_nanmath(@nospecialize(op), O::SymbolicUtils.BasicSymbolic{T}, st) where {T} = begin
+    expr = Expr(:call)
+    if op isa SymbolicUtils.BasicSymbolic{T}
+        push!(expr.args, SymbolicUtils.manual_dispatch_toexpr(op, st))
+    else
+        push!(expr.args, op)
+    end
+    args = parent(SymbolicUtils.arguments(O))
+    SymbolicUtils.@union_split_smallvec args for arg in args
+        push!(expr.args, Symbolics.toexpr(arg, st))
+    end
+    return expr
+end
+
+SymbolicUtils.operation(Symbolics.terms(out["abcd2"])[1].args[2].args[2].args[2].args[2].args[1])
+
+SymbolicUtils.StaticArrays = StaticArrays
+mytoexpr(op, st) = begin
+    println("op = ", op)
+    try 
+        if SymbolicUtils.operation(op) == SymbolicUtils.array_literal
+            println("op is array literal")
+            args = SymbolicUtils.arguments(op)
+            expr = Base.Expr(:call)
+            push!(expr.args, :(Symbolics.StaticArrays.MMatrix{2,2, ComplexF64}))
+            for arg in args[2:end]
+                push!(expr.args, Symbolics.toexpr(arg))
+            end
+            return expr
+        else
+            return Symbolics.toexpr(op, st)
+        end
+    catch
+        return Symbolics.toexpr(op, st)
+    end
+
+end
+
+SymbolicUtils.Code.manual_dispatch_toexpr(@nospecialize(x), st) = begin
+    if x isa SymbolicUtils.BasicSymbolic{SymbolicUtils.SymReal}
+        mytoexpr(x, st)
+    elseif x isa Vector{SymbolicUtils.BasicSymbolic{SymbolicUtils.SymReal}}
+        Symbolics.toexpr(x, st)
+    elseif x isa Matrix{SymbolicUtils.BasicSymbolic{SymbolicUtils.SymReal}}
+        Symbolics.toexpr(x, st)
+    elseif x isa SymbolicUtils.Symbol
+        Symbolics.toexpr(x, st)
+    elseif x isa SymbolicUtils.Expr
+        Symbolics.toexpr(x, st)
+    elseif x isa SymbolicUtils.Code.Let
+        Symbolics.toexpr(x, st)
+    elseif x isa SymbolicUtils.Code.Assignment
+        Symbolics.toexpr(x, st)
+    elseif x isa SymbolicUtils.Code.DestructuredArgs
+        Symbolics.toexpr(x, st)
+    elseif x isa SymbolicUtils.Code.MakeArray
+        Symbolics.toexpr(x, st)
+    elseif x isa SymbolicUtils.Code.SetArray
+        Symbolics.toexpr(x, st)
+    elseif x isa SymbolicUtils.Code.SetArray
+        Symbolics.toexpr(x, st)
+    else
+        Symbolics.toexpr(x, st)
+    end
+end
+
+Symbolics.toexpr(Symbolics.terms(out["abcd2"])[1].args[2].args[2].args[2].args[2].args[1])
