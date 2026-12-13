@@ -36,6 +36,31 @@ Base.@kwdef struct LENSBackend <: AbstractStateBackend
     threads::Int = 1
 end
 
+"""
+    SymbolicBackend()
+
+Evolves states whose amplitudes, gate matrices and parameters may each be numbers, symbolic
+expressions or a mix of both, and returns the state as expressions in whatever is still
+symbolic. Entries of the parameter vector `p` may be numbers, symbols or expressions (a
+parameter's own symbol keeps it symbolic) or values that are not numbers, such as a
+distribution from Distributions.jl, and so may the gate matrices left in the tree: e.g.
+`Distributions.Normal(μ, σ)` substituted for a parameter, with symbols `μ` and `σ` that are
+not parameters. Such a value is one random variable: the same value is the same variable
+wherever it occurs, in the tree, in `p` or in the state.
+
+It evaluates the gates from the expressions [`lower_state`](@ref) keeps, not from the
+generated functions, so it runs every `LoweredState`, also those the numeric backends
+reject. Gates that are numeric for `p` are applied numerically, and amplitudes that no
+symbolic gate reaches stay `ComplexF64`; the others become SymbolicUtils expressions
+(unwrapped, not `Num`). The state buffer must hold both, so `evolve!` takes a `Vector{Any}`
+(a `Matrix{Any}` for several parameter sets); `evolve` allocates one.
+
+Symbolic arithmetic is slow and the expressions grow with every symbolic gate they pass, so
+this is meant for small registers with a few symbolic parameters, e.g. a 9-qubit feature
+map with one random weight.
+"""
+struct SymbolicBackend <: AbstractStateBackend end
+
 function _run_gates!(ψ, backend::AbstractStateBackend, n, gates, matrices)
     backend isa LENSBackend &&
         error("LENSBackend needs LENS.jl: run `using LENS`, which loads QCSym's LENS extension")
@@ -140,28 +165,32 @@ columns one after another with its own buffers.
 
 A tree with several summands, e.g. a derivative, runs one simulation per summand from the
 same initial state and sums the results. `backend` chooses the simulator: `ReferenceBackend()`
-or, after `using LENS`, `LENSBackend()`.
+or, after `using LENS`, `LENSBackend()` evolve `ComplexF64` states for numeric parameters;
+[`SymbolicBackend()`](@ref SymbolicBackend) evolves states, gates and parameters that may be
+symbolic, in a `Vector{Any}` (`Matrix{Any}`).
 """
-function evolve!(ψ::AbstractVector{ComplexF64}, ls::LoweredState, p::AbstractVector;
+function evolve!(ψ::AbstractVector, ls::LoweredState, p::AbstractVector;
                  backend::AbstractStateBackend=ReferenceBackend())
     length(ψ) == 1 << ls.n || throw(DimensionMismatch(
         "a state on $(ls.n) qubits has length $(1 << ls.n), got $(length(ψ))"))
-    return _evolve_one!(ψ, ls, p, _Workspace(ls, backend), backend)
+    _check_inputs(ψ, ls, p, backend)
+    return _evolve_one!(ψ, ls, p, _workspace(ls, backend), backend)
 end
 
-function evolve!(Ψ::AbstractMatrix{ComplexF64}, ls::LoweredState, P::AbstractMatrix;
+function evolve!(Ψ::AbstractMatrix, ls::LoweredState, P::AbstractMatrix;
                  backend::AbstractStateBackend=ReferenceBackend(),
                  ntasks::Integer=Threads.nthreads())
     size(Ψ, 1) == 1 << ls.n || throw(DimensionMismatch(
         "states on $(ls.n) qubits have length $(1 << ls.n), got $(size(Ψ, 1))"))
     size(Ψ, 2) == size(P, 2) || throw(DimensionMismatch(
         "$(size(Ψ, 2)) states but $(size(P, 2)) parameter sets"))
+    _check_inputs(Ψ, ls, P, backend)
     ncols = size(Ψ, 2)
     ncols == 0 && return Ψ
     chunks = Iterators.partition(1:ncols, cld(ncols, clamp(ntasks, 1, ncols)))
     tasks = map(chunks) do cols
         Threads.@spawn begin
-            ws = _Workspace(ls, backend)
+            ws = _workspace(ls, backend)
             for k in cols
                 _evolve_one!(view(Ψ, :, k), ls, view(P, :, k), ws, backend)
             end
@@ -177,18 +206,235 @@ end
 
 Like [`evolve!`](@ref), on a copy: the state(s) evolved from `ψ0` for the parameter vector
 `p`, or one column per parameter set of the matrix `P`, all starting from `ψ0`. Without
-`ψ0`, for trees that contain their initial state (`Circuits.gcol2tree_chain_ket0`).
+`ψ0`, for trees that contain their initial state (`Circuits.gcol2tree_chain_ket0`). The copy
+is a `ComplexF64` array, or for `SymbolicBackend` an array of `Any`.
 """
-evolve(ψ0::AbstractVector, ls::LoweredState, p::AbstractVector; kwargs...) =
-    evolve!(Vector{ComplexF64}(ψ0), ls, p; kwargs...)
+evolve(ψ0::AbstractVector, ls::LoweredState, p::AbstractVector;
+       backend::AbstractStateBackend=ReferenceBackend(), kwargs...) =
+    evolve!(_state_array(backend, ψ0), ls, p; backend, kwargs...)
 
-evolve(ψ0::AbstractVector, ls::LoweredState, P::AbstractMatrix; kwargs...) =
-    evolve!(repeat(Vector{ComplexF64}(ψ0), 1, size(P, 2)), ls, P; kwargs...)
+evolve(ψ0::AbstractVector, ls::LoweredState, P::AbstractMatrix;
+       backend::AbstractStateBackend=ReferenceBackend(), kwargs...) =
+    evolve!(repeat(_state_array(backend, ψ0), 1, size(P, 2)), ls, P; backend, kwargs...)
 
-function evolve(ls::LoweredState, p_or_P::AbstractVecOrMat; kwargs...)
+function evolve(ls::LoweredState, p_or_P::AbstractVecOrMat;
+                backend::AbstractStateBackend=ReferenceBackend(), kwargs...)
     _reads_input(ls) && throw(ArgumentError(
         "this tree is applied to an initial state; pass one: evolve(ψ0, lowered, p)"))
     N = 1 << ls.n
     out = p_or_P isa AbstractMatrix ? zeros(ComplexF64, N, size(p_or_P, 2)) : zeros(ComplexF64, N)
-    return evolve!(out, ls, p_or_P; kwargs...)
+    return evolve!(_state_array(backend, out), ls, p_or_P; backend, kwargs...)
+end
+
+# A copy of the state(s) that `backend` can evolve in place.
+_state_array(::AbstractStateBackend, ψ) = Array{ComplexF64}(ψ)
+_state_array(::SymbolicBackend, ψ) = Array{Any}(ψ)
+
+# --- checks -------------------------------------------------------------------------
+
+# Numbers only: not Num, not BasicSymbolic, not a distribution. Arrays of numbers also pass,
+# for parameters that stand for a whole gate matrix.
+_isnumeric(x) = (x isa Number && !(x isa Symbolics.Num) && !(x isa Complex{Symbolics.Num})) ||
+                (x isa AbstractArray && all(_isnumeric, x))
+_numeric_params(P) = eltype(P) <: QCSym._NumericEntry || all(_isnumeric, P)
+
+function _check_inputs(Ψ, ls::LoweredState, P, backend::AbstractStateBackend)
+    name = nameof(typeof(backend))
+    eltype(Ψ) === ComplexF64 || throw(ArgumentError(
+        "$(name) evolves ComplexF64 states, got element type $(eltype(Ψ)); evolve " *
+        "symbolic amplitudes with backend=SymbolicBackend()"))
+    if !_is_numeric(ls)
+        what = String[]
+        isempty(ls.free) || push!(what, "$(join(string.(ls.free), ", ")), which are not parameters")
+        isempty(ls.opaque) || push!(what, "$(join(string.(ls.opaque), ", ")), which are not numbers")
+        throw(ArgumentError(
+            "$(name) cannot evolve this state: its gate matrices or coefficients contain " *
+            "$(join(what, ", and ")). Substitute them or pass them as parameters to " *
+            "lower_state, or evolve with backend=SymbolicBackend()"))
+    end
+    if !_numeric_params(P)
+        bad = unique(string(x) for x in P if !_isnumeric(x))
+        throw(ArgumentError(
+            "$(name) needs numeric parameters, got $(join(first(bad, 3), ", "))" *
+            "$(length(bad) > 3 ? ", …" : ""); evolve with backend=SymbolicBackend()"))
+    end
+    return nothing
+end
+
+function _check_inputs(Ψ, ::LoweredState, _, ::SymbolicBackend)
+    T = eltype(Ψ)
+    ComplexF64 <: T && SymbolicUtils.BasicSymbolic{SymbolicUtils.SymReal} <: T ||
+        throw(ArgumentError(
+            "SymbolicBackend writes numbers and symbolic expressions into the state, which " *
+            "an array of $(T) cannot hold: pass a Vector{Any} (Matrix{Any} for several " *
+            "parameter sets), or use evolve, which allocates one"))
+    return nothing
+end
+
+# --- SymbolicBackend ----------------------------------------------------------------
+
+_workspace(ls::LoweredState, backend::AbstractStateBackend) = _Workspace(ls, backend)
+_workspace(ls::LoweredState, ::SymbolicBackend) = _SymbolicWorkspace(ls)
+
+# The slot matrices (the constant ones shared with the LoweredState, the parametric ones
+# replaced per parameter set, ComplexF64 if numeric, else Any) and the coefficients.
+struct _SymbolicWorkspace
+    matrices::Vector{AbstractMatrix}
+    coeffs::Vector{Any}
+end
+
+_SymbolicWorkspace(ls::LoweredState) = _SymbolicWorkspace(
+    AbstractMatrix[A === nothing ? zeros(ComplexF64, 0, 0) : A for A in ls.const_matrices],
+    Vector{Any}(undef, ls.ncoeffs))
+
+function _evolve_one!(ψ, ls::LoweredState, p, ws::_SymbolicWorkspace, ::SymbolicBackend)
+    length(p) == length(ls.params) || throw(DimensionMismatch(
+        "the state was lowered for $(length(ls.params)) parameters, got $(length(p)) values"))
+    hidden = _OpaqueTable()
+    subs = _parameter_substitutions(ls, p, hidden)
+    for (k, slot) in enumerate(ls.param_slots)
+        ws.matrices[slot] = _evaluate_matrix(ls.param_entries[k], subs, ls.slot_dims[slot])
+    end
+    for k in 1:ls.ncoeffs
+        ws.coeffs[k] = _evaluate(ls.coeff_exprs[k], subs)
+    end
+    input = _reads_input(ls) ?
+        Any[_amplitude(_hide_opaque(_symbolic_value(x), hidden)) for x in ψ] : nothing
+    acc = nothing
+    for s in ls.summands
+        work = s.start == 0 ? copy(input) : _basis_state(ls.kets[s.start])
+        for g in s.gates
+            _apply_gate_symbolic!(work, ws.matrices[g.slot], g.qubits, ls.n)
+        end
+        if acc === nothing && s.coeff == 0
+            acc = work
+        else
+            acc === nothing && (acc = Any[zero(ComplexF64) for _ in work])
+            c = s.coeff == 0 ? one(ComplexF64) : ws.coeffs[s.coeff]
+            for k in eachindex(acc)
+                acc[k] = _amplitude(_muladd(c, work[k], acc[k]))
+            end
+        end
+    end
+    # put the values that are not numbers back in place of their placeholders
+    restore = Dict{Any, Any}(ph => v for (v, ph) in hidden.placeholder)
+    for (k, a) in zip(eachindex(ψ), acc)
+        ψ[k] = a isa SymbolicUtils.BasicSymbolic && !isempty(restore) ?
+            _amplitude(SymbolicUtils.substitute(a, restore; fold=Val(false))) : a
+    end
+    return ψ
+end
+
+# A parameter value or amplitude as given: Num unwrapped, anything that is neither a number
+# nor an expression (e.g. a Distributions.Normal(0, 1)) wrapped as a constant.
+_symbolic_value(v::Union{Symbolics.Num, Complex{Symbolics.Num}}) = Symbolics.unwrap(v)
+_symbolic_value(v::Union{Number, AbstractArray, SymbolicUtils.BasicSymbolic}) = v
+_symbolic_value(v) = SymbolicUtils.Const{SymbolicUtils.SymReal}(v)
+
+# A number as ComplexF64, an expression as it is.
+function _amplitude(x)
+    x = _entry(x)
+    return x isa Number ? ComplexF64(x) : x
+end
+
+# What to substitute into the slot entries and coefficients for the parameter vector p: the
+# parameters' values, with every value that is not a number hidden behind a placeholder. The
+# hidden values of the LoweredState get the parameters substituted too, and those that become
+# equal to each other or to one in p become one variable.
+function _parameter_substitutions(ls::LoweredState, p, hidden::_OpaqueTable)
+    values = Dict{Any, Any}()
+    subs = Dict{Any, Any}()
+    for (s, v) in zip(ls.params, p)
+        s = Symbolics.unwrap(s)
+        v = _symbolic_value(v)
+        isequal(s, v) && continue
+        values[s] = v
+        subs[s] = _hide_opaque(v, hidden)
+    end
+    for (o, ph) in zip(ls.opaque, ls.placeholders)
+        # without folding, a distribution with numbers for its parameters stays a term
+        isempty(values) || (o = SymbolicUtils.substitute(o, values; fold=Val(false)))
+        rep = _placeholder!(hidden, o, ph)
+        isequal(rep, ph) || (subs[ph] = rep)
+    end
+    return subs
+end
+
+_evaluate(e, subs) = e isa SymbolicUtils.BasicSymbolic ?
+    _amplitude(SymbolicUtils.substitute(e, subs; fold=Val(true))) : _amplitude(e)
+
+function _evaluate_matrix(E, subs, dim)
+    if !(E isa AbstractMatrix)
+        # a matrix that only has entries once the parameters are in
+        F = _matrix_entries(SymbolicUtils.substitute(E, subs; fold=Val(true)), dim)
+        F === nothing && throw(DimensionMismatch(
+            "a gate on $(trailing_zeros(dim)) qubit(s) needs a $(dim)x$(dim) matrix, " *
+            "got $(E) for these parameters"))
+        E, subs = F, Dict{Any, Any}()
+    end
+    A = Matrix{Any}(undef, dim, dim)
+    for i in eachindex(A, E)
+        A[i] = _evaluate(E[i], subs)
+    end
+    return all(x -> x isa ComplexF64, A) ? Matrix{ComplexF64}(A) : A
+end
+
+function _basis_state(k::QCSym.BasisKet)
+    ψ = Any[zero(ComplexF64) for _ in 1:(1 << k.n)]
+    ψ[k.index + 1] = one(ComplexF64)
+    return ψ
+end
+
+_isexactzero(x) = x isa Number && iszero(x)
+_isexactone(x) = x isa Number && isone(x)
+
+# acc + m * x, without building terms for exact zeros and ones
+function _muladd(m, x, acc)
+    (_isexactzero(m) || _isexactzero(x)) && return acc
+    t = _isexactone(m) ? x : _isexactone(x) ? m : m * x
+    return _isexactzero(acc) ? t : acc + t
+end
+
+# QCSym._apply_gate! for amplitudes and matrix entries that may be expressions. A group of
+# amplitudes that are all numbers, under a numeric gate, is done in ComplexF64.
+function _apply_gate_symbolic!(ψ::AbstractVector, M::AbstractMatrix, qubits, n::Integer)
+    k = length(qubits)
+    D = 1 << k
+    size(M) == (D, D) || throw(DimensionMismatch(
+        "a gate on $(k) qubit(s) needs a $(D)x$(D) matrix, got $(join(size(M), 'x'))"))
+    offsets = Vector{Int}(undef, D)
+    for s in 0:D-1
+        o = 0
+        for (j, q) in enumerate(qubits)
+            ((s >> (k - j)) & 1) == 1 && (o |= QCSym._qubit_bit(n, q))
+        end
+        offsets[s+1] = o
+    end
+    mask = offsets[D]
+    tmp = Vector{Any}(undef, D)
+    numeric_gate = M isa AbstractMatrix{ComplexF64}
+    for base in 0:length(ψ)-1
+        (base & mask) == 0 || continue
+        for s in 1:D
+            tmp[s] = ψ[base + offsets[s] + 1]
+        end
+        if numeric_gate && all(x -> x isa ComplexF64, tmp)
+            for r in 1:D
+                acc = zero(ComplexF64)
+                for s in 1:D
+                    acc += M[r, s] * (tmp[s]::ComplexF64)
+                end
+                ψ[base + offsets[r] + 1] = acc
+            end
+        else
+            for r in 1:D
+                acc = zero(ComplexF64)
+                for s in 1:D
+                    acc = _muladd(M[r, s], tmp[s], acc)
+                end
+                ψ[base + offsets[r] + 1] = _amplitude(acc)
+            end
+        end
+    end
+    return ψ
 end

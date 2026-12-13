@@ -30,6 +30,11 @@ A statevector-like tree prepared by [`lower_state`](@ref): a flat sum of gate ch
 gate matrices deduplicated into slots, and generated functions that evaluate the
 parameter-dependent slots and the coefficients for one parameter vector. It does not depend
 on the simulator; [`evolve!`](@ref) runs it on a backend.
+
+It also keeps the parameter-dependent slots and the coefficients as expressions, which
+[`SymbolicBackend`](@ref) evaluates instead. If they contain symbols that are not parameters
+(`free`) or values that are not numbers (`opaque`, e.g. a distribution from Distributions.jl),
+there are no generated functions and only `SymbolicBackend` can evolve it.
 """
 struct LoweredState{FM, FC}
     n::Int
@@ -50,15 +55,29 @@ struct LoweredState{FM, FC}
     # in place, `coeff_values(coeffs, p)`
     coeff_values::FC
     ncoeffs::Int
+    # For SymbolicBackend, the parametric slots in `param_slots` order, each a matrix of its
+    # entries (or, if it only becomes a matrix once the parameters are in, the expression),
+    # and the coefficients. In both, every value that is not a number is replaced by a
+    # placeholder symbol: `opaque[k]` is the value behind `placeholders[k]`.
+    param_entries::Vector{Any}
+    coeff_exprs::Vector{Any}
+    placeholders::Vector{Any}
+    opaque::Vector{Any}
+    # the symbols the slots and coefficients depend on that are not parameters
+    free::Vector{Any}
 end
 
 _reads_input(ls::LoweredState) = any(s -> s.start == 0, ls.summands)
+
+# Can a numeric backend evolve it, i.e. are there generated functions for the parameters?
+_is_numeric(ls::LoweredState) = isempty(ls.free) && isempty(ls.opaque)
 
 function Base.show(io::IO, ls::LoweredState)
     print(io, "LoweredState(", ls.n, " qubits, ", length(ls.summands), " summand(s), ",
           length(ls.slot_dims), " gate matrices of which ", length(ls.param_slots),
           " parametric")
     _reads_input(ls) && print(io, ", applied to an input state")
+    _is_numeric(ls) || print(io, ", symbolic only")
     print(io, ")")
 end
 
@@ -78,14 +97,20 @@ such a sum, with one chain per gate that depends on the variable. Anything else,
 tree from `gcol2tree2`, is rejected.
 
 `params` are the symbols that vary between parameter sets, in the order of the parameter
-vectors passed to `evolve!`. Gate matrices and coefficients may depend on nothing else.
+vectors passed to `evolve!`. For the numeric backends, gate matrices and coefficients may
+depend on nothing else. Whatever else they hold is kept for [`SymbolicBackend`](@ref), and
+only it can evolve the result: symbols that are not parameters, and values that are not
+numbers, such as a distribution from Distributions.jl substituted for a parameter
+(`Distributions.Normal(μ, σ)`). Such a value is one random variable: the same value is the
+same variable wherever it occurs.
 
 Gate leaves left in a gate matrix by the substitutions before are filled in from `gcol`, the
 gate collection (or circuit) the tree was built from. These are a parametric gate's call such
 as `P_s7qt3qc(...)`, which becomes the gate's `matrix_alt` with the call's arguments for its
 parameters, and a gate symbol, which becomes its `matrix_numeric`; both are matched by the
-gate's name. Without `gcol`, or for anything else unresolved (a `Differential`, a symbol that
-is not a parameter), lowering stops with an error that lists the leaves.
+gate's name. Without `gcol`, or for anything else that cannot become a matrix (a
+`Differential`, a gate symbol that is not a parameter), lowering stops with an error that
+lists the leaves.
 """
 function lower_state(tree, params; gcol=nothing)
     root = Symbolics.unwrap(tree)
@@ -121,7 +146,6 @@ function lower_state(tree, params; gcol=nothing)
         end
         coeff = 0
         if !_isone(t.coeff)
-            _check_free(t.coeff, paramset, "a coefficient")
             coeff = something(findfirst(c -> isequal(c, t.coeff), coeff_exprs), 0)
             coeff == 0 && (push!(coeff_exprs, t.coeff); coeff = length(coeff_exprs))
         end
@@ -133,27 +157,50 @@ function lower_state(tree, params; gcol=nothing)
         push!(summands, Summand(coeff, gates, start))
     end
 
+    hidden = _OpaqueTable()
+    free = Set{Any}()
     const_matrices = Union{Nothing, Matrix{ComplexF64}}[]
     param_slots = Int[]
+    param_entries = Any[]
     for (slot, M) in enumerate(slot_exprs)
-        if _has_free_symbols(M)
-            push!(const_matrices, nothing)
-            push!(param_slots, slot)
-        else
+        dim = slot_dims[slot]
+        if !_has_free_symbols(M) && !_has_opaque(M)
             A = _numeric_matrix(QCSym.eval_numeric(M))
-            size(A) == (slot_dims[slot], slot_dims[slot]) || throw(DimensionMismatch(
-                "a gate on $(trailing_zeros(slot_dims[slot])) qubit(s) needs a " *
-                "$(slot_dims[slot])x$(slot_dims[slot]) matrix, got $(join(size(A), 'x'))"))
+            size(A) == (dim, dim) || throw(DimensionMismatch(
+                "a gate on $(trailing_zeros(dim)) qubit(s) needs a " *
+                "$(dim)x$(dim) matrix, got $(join(size(A), 'x'))"))
             push!(const_matrices, A)
+            continue
+        end
+        push!(const_matrices, nothing)
+        push!(param_slots, slot)
+        left = _not_parameters(M, paramset)
+        union!(free, left)
+        E = _matrix_entries(M, dim)
+        if E === nothing
+            # A whole matrix as a parameter (out of place below) is fine, a symbol that is
+            # not a parameter (e.g. a gate symbol without `gcol`) can never become one.
+            isempty(left) && !_has_opaque(M) || _throw_unresolved(M, left)
+            push!(param_entries, _hide_opaque(M, hidden))
+        else
+            push!(param_entries, map(e -> _fold(_hide_opaque(e, hidden)), E))
         end
     end
-    matrix_values, nvalues = isempty(param_slots) ? (nothing, 0) :
+    foreach(c -> union!(free, _not_parameters(c, paramset)), coeff_exprs)
+    coeff_hidden = Any[_fold(_hide_opaque(c, hidden)) for c in coeff_exprs]
+
+    # the numeric backends get generated functions, if these can evaluate everything
+    numeric = isempty(free) && isempty(hidden)
+    matrix_values, nvalues = !numeric || isempty(param_slots) ? (nothing, 0) :
         _build_matrix_values(Any[slot_exprs[s] for s in param_slots],
                              sum(slot_dims[s]^2 for s in param_slots), params)
-    coeff_values = isempty(coeff_exprs) ? nothing : _build_values!(coeff_exprs, params)
+    coeff_values = !numeric || isempty(coeff_exprs) ? nothing : _build_values!(coeff_exprs, params)
 
     return LoweredState(n, collect(Any, params), summands, kets, slot_dims, const_matrices,
-                        param_slots, matrix_values, nvalues, coeff_values, length(coeff_exprs))
+                        param_slots, matrix_values, nvalues, coeff_values, length(coeff_exprs),
+                        param_entries, coeff_hidden,
+                        Any[hidden.placeholder[o] for o in hidden.values], copy(hidden.values),
+                        sort!(collect(Any, free); by=string))
 end
 
 # The out-of-place function of `build_function`: called with a parameter vector, it returns
@@ -362,6 +409,9 @@ function _unresolved(M, paramset)
     return unique(out)
 end
 
+# Fills in the gate leaves of M from the gate collection. Calls of symbolic functions and
+# Differentials that are left cannot be evaluated, not even symbolically, so they are an
+# error; symbols that are not parameters stay, for SymbolicBackend.
 function _resolve_leaves(M, paramset, gates_by_name)
     left = _unresolved(M, paramset)
     if !isempty(left) && gates_by_name !== nothing
@@ -375,18 +425,113 @@ function _resolve_leaves(M, paramset, gates_by_name)
             left = _unresolved(M, paramset)
         end
     end
-    isempty(left) || throw(ArgumentError(
-        "a gate matrix still contains $(join(string.(left), ", ")). Substitute them, pass " *
-        "them as parameters, or pass the gate collection as `gcol` for gate leaves; gate " *
-        "matrix: $(M)"))
+    any(SymbolicUtils.iscall, left) && _throw_unresolved(M, left)
     return M
 end
 
-function _check_free(x, paramset, what)
-    extra = [v for v in _free_symbols!(Set{Any}(), x, IdDict()) if !(v in paramset)]
-    isempty(extra) || throw(ArgumentError(
-        "$(what) depends on $(join(string.(extra), ", ")), which are not parameters: $(x)"))
-    return nothing
+_throw_unresolved(M, left) = throw(ArgumentError(
+    "a gate matrix still contains $(isempty(left) ? "values that are not numbers" :
+                                    join(string.(left), ", ")). Substitute them, pass " *
+    "them as parameters, or pass the gate collection as `gcol` for gate leaves; gate " *
+    "matrix: $(M)"))
+
+_not_parameters(x, paramset) =
+    [v for v in _free_symbols!(Set{Any}(), x, IdDict()) if !(v in paramset)]
+
+# The entries of a gate matrix as a `dim x dim` Matrix{Any}, or nothing if M is not (yet) a
+# matrix of that size, e.g. a symbol that stands for a whole matrix.
+function _matrix_entries(M, dim)
+    A = Symbolics.unwrap(M)
+    if A isa SymbolicUtils.BasicSymbolic
+        A = SymbolicUtils.isconst(A) ? SymbolicUtils.unwrap_const(A) :
+            try Symbolics.scalarize(A) catch; nothing end
+    end
+    A isa AbstractMatrix && size(A) == (dim, dim) || return nothing
+    return Matrix{Any}(map(_entry, A))
+end
+
+# An entry as SymbolicBackend works with it: a number, or an unwrapped expression.
+function _entry(x)
+    x = Symbolics.unwrap(x)
+    if x isa SymbolicUtils.BasicSymbolic && SymbolicUtils.isconst(x)
+        v = SymbolicUtils.unwrap_const(x)
+        v isa Number && return v
+    end
+    return x
+end
+
+# Folds the constant subexpressions of x, e.g. `exp(0)` in a gate's matrix_alt.
+_fold(x) = x isa SymbolicUtils.BasicSymbolic ?
+    _entry(SymbolicUtils.substitute(x, Dict{Any, Any}(); fold=Val(true))) : _entry(x)
+
+# --- values that are not numbers ----------------------------------------------------
+
+# A value that is not a number, e.g. a distribution from Distributions.jl, cannot take part in
+# arithmetic: `cos((π - x) * Normal(μ, σ))` exists as a substituted tree, but SymbolicUtils
+# refuses to build it, and with numbers for μ and σ folding would call `cos` on a
+# distribution. So SymbolicBackend computes with a placeholder symbol in its place and puts
+# the value back at the end. Equal values share one placeholder: they are one variable.
+struct _OpaqueTable
+    placeholder::Dict{Any, Any}   # value => placeholder
+    values::Vector{Any}           # in the order they were met
+end
+
+_OpaqueTable() = _OpaqueTable(Dict{Any, Any}(), Any[])
+
+Base.isempty(t::_OpaqueTable) = isempty(t.values)
+
+# The placeholder of `value`, `ph` (or a new one) if it has none yet.
+function _placeholder!(t::_OpaqueTable, value, ph=nothing)
+    existing = get(t.placeholder, value, nothing)
+    existing === nothing || return existing
+    ph === nothing && (ph = Symbolics.unwrap(Symbolics.variable(gensym(:opaque))))
+    t.placeholder[value] = ph
+    push!(t.values, value)
+    return ph
+end
+
+# The innermost subexpression that is not a number: a constant holding one, or a call whose
+# symtype says so (`Normal(μ, σ)` has symtype `Normal{Real}`). A product with one has symtype
+# `Any` and is not opaque itself.
+function _isopaque(x::SymbolicUtils.BasicSymbolic)
+    if SymbolicUtils.isconst(x)
+        v = SymbolicUtils.unwrap_const(x)
+        return !(v isa Number || v isa AbstractArray)
+    end
+    T = SymbolicUtils.symtype(x)
+    return !(T === Any || T <: Number || T <: AbstractArray || T <: SymbolicUtils.FnType)
+end
+
+function _opaque_subterms!(out, x, seen::IdDict)
+    x = Symbolics.unwrap(x)
+    if x isa AbstractArray
+        foreach(e -> _opaque_subterms!(out, e, seen), x)
+    elseif x isa SymbolicUtils.BasicSymbolic
+        haskey(seen, x) && return out
+        seen[x] = true
+        if _isopaque(x)
+            any(o -> isequal(o, x), out) || push!(out, x)
+        elseif SymbolicUtils.isconst(x)
+            v = SymbolicUtils.unwrap_const(x)
+            v isa AbstractArray && _opaque_subterms!(out, v, seen)
+        elseif SymbolicUtils.iscall(x)
+            foreach(a -> _opaque_subterms!(out, a, seen), SymbolicUtils.arguments(x))
+        end
+    end
+    return out
+end
+
+_has_opaque(x) = !isempty(_opaque_subterms!(Any[], x, IdDict()))
+
+# x with every value that is not a number replaced by its placeholder in `t`
+function _hide_opaque(x, t::_OpaqueTable)
+    x = Symbolics.unwrap(x)
+    x isa AbstractArray && return map(e -> _hide_opaque(e, t), x)
+    x isa SymbolicUtils.BasicSymbolic || return x
+    found = _opaque_subterms!(Any[], x, IdDict())
+    isempty(found) && return x
+    subs = Dict{Any, Any}(o => _placeholder!(t, o) for o in found)
+    return SymbolicUtils.substitute(x, subs; fold=Val(false))
 end
 
 function _gates_by_name(gcol)

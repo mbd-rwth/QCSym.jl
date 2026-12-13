@@ -4,6 +4,7 @@ import Symbolics
 import SymbolicUtils
 import StaticArrays
 import LinearAlgebra
+import Distributions
 import QCSym
 
 isdefined(Main, :ZZHelpers) || include(joinpath(@__DIR__, "zz_helpers.jl"))
@@ -11,6 +12,16 @@ import .ZZHelpers
 
 # outside the testset, so that @allocated measures the call and not the code around it
 _allocated_fill(ws, l, p) = @allocated QCSym.Simulation._fill_values!(ws, l, p)
+
+# The amplitudes of a SymbolicBackend result with numbers for what is still symbolic: `pairs`
+# map symbols, or distributions, to values. Fails if anything symbolic is left.
+function _numbers(ψ, pairs...)
+    subs = Dict{Any, Any}(Symbolics.unwrap(k) => v for (k, v) in pairs)
+    return map(ψ) do a
+        a isa SymbolicUtils.BasicSymbolic || return ComplexF64(a)
+        ComplexF64(QCSym.Simulation._entry(SymbolicUtils.substitute(a, subs; fold=Val(true))))
+    end
+end
 
 @testset verbose=true "Simulation Tests" begin
     println("Running simulation tests...")
@@ -126,9 +137,19 @@ _allocated_fill(ws, l, p) = @allocated QCSym.Simulation._fill_values!(ws, l, p)
         err = try S.lower_state(dψ, params); nothing catch e; e end
         @test err isa ArgumentError
         @test occursin("P_s", sprint(showerror, err))
-        # ... which only the gate collection can fill in; a missing parameter stays an error
+        # ... which only the gate collection can fill in
         @test S.lower_state(dψ, params; gcol=qc) isa S.LoweredState
-        @test_throws ArgumentError S.lower_state(dψ, x; gcol=qc)
+        # a symbol that is not a parameter is left for SymbolicBackend, the numeric backends
+        # refuse the state
+        lx = S.lower_state(dψ, x; gcol=qc)
+        @test !S._is_numeric(lx)
+        @test isequal(lx.free, Symbolics.unwrap.(η))
+        err = try S.evolve(lx, rand(length(x))); nothing catch e; e end
+        @test err isa ArgumentError
+        @test occursin("η1", sprint(showerror, err)) && occursin("SymbolicBackend", sprint(showerror, err))
+        q = rand(length(params))
+        @test _numbers(S.evolve(lx, q[1:2]; backend=S.SymbolicBackend()), (η .=> q[3:4])...) ≈
+              S.evolve(S.lower_state(dψ, params; gcol=qc), q)
         # an unsubstituted derivative cannot be filled in
         dψraw = QCSym.kron_derivative(SymbolicUtils.substitute(C.gcol2tree_chain_ket0(qc), outer), η[1])
         @test_throws ArgumentError S.lower_state(dψraw, params; gcol=qc)
@@ -148,6 +169,9 @@ _allocated_fill(ws, l, p) = @allocated QCSym.Simulation._fill_values!(ws, l, p)
         l = S.lower_state(t, [α]; gcol=qc)
         @test length(l.summands) == 3
         @test S.evolve(l, [0.5]) ≈ (0.5 + 2 + 2) * dense_unitary(qc)[:, 1]
+        # a symbolic coefficient
+        ψα = S.evolve(l, [α]; backend=S.SymbolicBackend())
+        @test _numbers(ψα, α => 0.5) ≈ (0.5 + 2 + 2) * dense_unitary(qc)[:, 1]
     end
 
     @testset "what cannot be lowered" begin
@@ -188,9 +212,132 @@ _allocated_fill(ws, l, p) = @allocated QCSym.Simulation._fill_values!(ws, l, p)
             f, nv = S._build_matrix_values(Any[M], nentries, [θ])
             @test nv == nvalues
             l = S.LoweredState(1, Any[θ], [S.Summand(0, [S.GateRef([1], 1)], 1)], [ket], [2],
-                               Union{Nothing, Matrix{ComplexF64}}[nothing], [1], f, nv, nothing, 0)
+                               Union{Nothing, Matrix{ComplexF64}}[nothing], [1], f, nv, nothing, 0,
+                               Any[S._matrix_entries(M, 2)], Any[], Any[], Any[], Any[])
             @test S.evolve(l, [0.3]) ≈ [cos(0.3), sin(0.3)]
+            ψθ = S.evolve(l, [θ]; backend=S.SymbolicBackend())
+            @test isequal(ψθ, Any[Symbolics.unwrap(cos(θ)), Symbolics.unwrap(sin(θ))])
         end
+    end
+
+    @testset "SymbolicBackend: numbers and symbols" begin
+        B = S.SymbolicBackend()
+        qc = mixed_circuit()
+        U = dense_unitary(qc)
+        # all numeric: the reference results, as ComplexF64 entries of a Vector{Any}
+        l0 = S.lower_state(C.gcol2tree_chain_ket0(qc), []; gcol=qc)
+        ψ = S.evolve(l0, Float64[]; backend=B)
+        @test ψ isa Vector{Any} && all(a -> a isa ComplexF64, ψ)
+        @test ComplexF64.(ψ) ≈ U[:, 1]
+        l = S.lower_state(C.gcol2tree_chain(qc), []; gcol=qc)
+        v = rand(ComplexF64, 32)
+        @test ComplexF64.(S.evolve(v, l, Float64[]; backend=B)) ≈ U * v
+        V = rand(ComplexF64, 32, 3)
+        @test ComplexF64.(S.evolve!(Matrix{Any}(V), l, zeros(0, 3); backend=B, ntasks=2)) ≈ U * V
+
+        # a symbolic state, and one that is symbolic in two amplitudes only
+        a = [Symbolics.variable(:a, k) for k in 1:32]
+        @test _numbers(S.evolve(a, l, Float64[]; backend=B), (a .=> v)...) ≈ U * v
+        mixed = Any[k <= 2 ? a[k] : v[k] for k in 1:32]
+        ψm = S.evolve(mixed, l, Float64[]; backend=B)
+        @test any(x -> x isa ComplexF64, ψm) && any(x -> x isa SymbolicUtils.BasicSymbolic, ψm)
+        @test _numbers(ψm, (a[1:2] .=> v[1:2])...) ≈ U * v
+
+        # gates that are not symmetric, one of them on qubits out of order, each with a
+        # symbolic entry, against the dense embedding
+        θ = Symbolics.variable(:θ)
+        A, Bm = rand(ComplexF64, 4, 4), rand(ComplexF64, 2, 2)
+        As, Bs = Matrix{Any}(A), Matrix{Any}(Bm)
+        As[2, 3] = θ
+        Bs[1, 2] = 2θ
+        tg = QCSym.:⊙(QCSym.GateOn(3, (2,))(Bs), QCSym.:⊙(QCSym.GateOn(3, (3, 1))(As), QCSym.ket0(3)))
+        lg = S.lower_state(tg, [θ])
+        ψg = S.evolve(lg, [θ]; backend=B)
+        A[2, 3], Bm[1, 2] = 0.7, 1.4
+        @test _numbers(ψg, θ => 0.7) ≈
+              ZZHelpers.dense_embed(Bm, (2,), 3) * ZZHelpers.dense_embed(A, (3, 1), 3)[:, 1]
+
+        # symbolic parameters, in a state and in its derivative (a sum of chains)
+        qc, x, η, outer = ZZHelpers.zz_circuit(3, 1)
+        params = vcat(x, η)
+        ψt, dψt = ZZHelpers.derivative_two_loops(C.gcol2tree_chain_ket0(qc), qc, outer, η[1])
+        p = rand(length(params))
+        for lt in (S.lower_state(ψt, params; gcol=qc), S.lower_state(dψt, params; gcol=qc))
+            @test ComplexF64.(S.evolve(lt, p; backend=B)) ≈ S.evolve(lt, p)
+            # a parameter's own symbol keeps it symbolic
+            ps = Any[p...]
+            ps[4] = η[1]
+            ψs = S.evolve(lt, ps; backend=B)
+            @test any(x -> x isa SymbolicUtils.BasicSymbolic, ψs)
+            @test _numbers(ψs, η[1] => p[4]) ≈ S.evolve(lt, p)
+        end
+        # parameter sets as columns
+        lψ = S.lower_state(ψt, params; gcol=qc)
+        P = Matrix{Any}(rand(length(params), 3))
+        P[4, 2] = η[1]
+        Ψ = S.evolve(lψ, P; backend=B, ntasks=3)
+        @test ComplexF64.(Ψ[:, 1]) ≈ S.evolve(lψ, Float64.(P[:, 1]))
+        @test _numbers(Ψ[:, 2], η[1] => 0.3) ≈ S.evolve(lψ, Float64[P[1:3, 2]; 0.3; P[5:end, 2]])
+
+        # what the backends refuse
+        @test_throws ArgumentError S.evolve!(zeros(ComplexF64, 8), lψ, P[:, 2]; backend=B)
+        err = try S.evolve(lψ, P[:, 2]); nothing catch e; e end
+        @test err isa ArgumentError && occursin("η1", sprint(showerror, err))
+        @test_throws ArgumentError S.evolve!(Vector{Any}(undef, 8), lψ, p)
+        @test_throws DimensionMismatch S.evolve(lψ, p[1:end-1]; backend=B)
+    end
+
+    @testset "SymbolicBackend: distributions" begin
+        B = S.SymbolicBackend()
+        Symbolics.@variables μ σ μ2 σ2
+        N = Distributions.Normal(μ, σ)
+        N2 = Distributions.Normal(μ2, σ2)
+        qc, x, η, outer = ZZHelpers.zz_circuit(3, 1)
+        params = vcat(x, η)
+        ψt = SymbolicUtils.substitute(C.gcol2tree_chain_ket0(qc), outer)
+        lψ = S.lower_state(ψt, params; gcol=qc)
+        q = rand(length(params))
+        t = 0.37
+        # the state for the weights w, as a reference
+        ref(w...) = S.evolve(lψ, [q[1:3]; w...])
+
+        # As in examples/distributions: a distribution substituted for η1 in the tree. η1 is
+        # the weight of the P gate on every qubit, so all three share one random variable.
+        ld = S.lower_state(SymbolicUtils.substitute(ψt, Dict(Symbolics.unwrap(η[1]) => N)),
+                           params[[1, 2, 3, 5, 6]]; gcol=qc)
+        @test !S._is_numeric(ld)
+        @test isequal(ld.free, Symbolics.unwrap.([μ, σ]))
+        @test isequal(ld.opaque, Any[N])
+        @test occursin("symbolic only", sprint(show, ld))
+        err = try S.evolve(ld, q[[1, 2, 3, 5, 6]]); nothing catch e; e end
+        @test err isa ArgumentError
+        @test occursin("Normal", sprint(showerror, err)) && occursin("SymbolicBackend", sprint(showerror, err))
+        ψd = S.evolve(ld, q[[1, 2, 3, 5, 6]]; backend=B)
+        # the distribution is in the result, and a draw t of it gives the state for η1 = t
+        @test any(a -> a isa SymbolicUtils.BasicSymbolic && S._has_opaque(a), ψd)
+        @test _numbers(ψd, N => t) ≈ ref(t, q[5], q[6])
+
+        # the same through p, without touching the tree
+        ψp = S.evolve(lψ, Any[q[1:3]; N; q[5:6]]; backend=B)
+        @test _numbers(ψp, N => t) ≈ ref(t, q[5], q[6])
+        # one distribution for two parameters is one variable, two distributions are two
+        @test _numbers(S.evolve(lψ, Any[q[1:3]; t; N; N]; backend=B), N => 0.8) ≈ ref(t, 0.8, 0.8)
+        @test _numbers(S.evolve(lψ, Any[q[1:3]; t; N; N2]; backend=B), N => 0.8, N2 => -0.4) ≈
+              ref(t, 0.8, -0.4)
+        # also between the tree and p
+        @test _numbers(S.evolve(ld, Any[q[1:3]; N; q[6]]; backend=B), N => 0.8) ≈ ref(0.8, 0.8, q[6])
+
+        # numbers for the distribution's own parameters: it stays a term, it is not folded
+        # into an evaluated distribution
+        ldμ = S.lower_state(SymbolicUtils.substitute(ψt, Dict(Symbolics.unwrap(η[1]) => N)),
+                            [params[[1, 2, 3, 5, 6]]; μ; σ]; gcol=qc)
+        @test isempty(ldμ.free) && !S._is_numeric(ldμ)
+        ψμ = S.evolve(ldμ, [q[[1, 2, 3, 5, 6]]; 0.5; 0.1]; backend=B)
+        Nnum = SymbolicUtils.substitute(N, Dict(Symbolics.unwrap(μ) => 0.5, Symbolics.unwrap(σ) => 0.1))
+        @test _numbers(ψμ, Nnum => t) ≈ ref(t, q[5], q[6])
+        # a distribution object passed in p
+        ψo = S.evolve(lψ, Any[q[1:3]; Distributions.Normal(0.5, 0.1); q[5:6]]; backend=B)
+        @test any(a -> a isa SymbolicUtils.BasicSymbolic && S._has_opaque(a), ψo)
     end
 
     @testset "LENSBackend without LENS" begin
