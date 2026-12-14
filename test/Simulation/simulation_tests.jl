@@ -23,6 +23,67 @@ function _numbers(ψ, pairs...)
     end
 end
 
+# A tree with distributions (or expressions) substituted for symbols, without folding, so
+# that a distribution with numbers for its parameters stays a term.
+_subdist(t, pairs...) = SymbolicUtils.substitute(Symbolics.unwrap(t),
+    Dict{Any, Any}(Symbolics.unwrap(k) => Symbolics.unwrap(v) for (k, v) in pairs); fold=Val(false))
+
+# Gauss–Hermite nodes and weights for E over Normal(μ, σ)
+function _hermite_nodes(μ, σ, m)
+    t, V = LinearAlgebra.eigen(LinearAlgebra.SymTridiagonal(zeros(m), [sqrt(k / 2) for k in 1:m-1]))
+    return μ .+ sqrt(2) * σ .* t, V[1, :] .^ 2
+end
+
+# The reference moments: the numeric state for every parameter set (column of P), averaged
+# with the weights w.
+function _averages(l, P, w; ψ0=nothing)
+    Ψ = ψ0 === nothing ? QCSym.Simulation.evolve(l, P) : QCSym.Simulation.evolve(ψ0, l, P)
+    return Ψ * w, (Ψ .* transpose(w)) * Ψ'
+end
+
+# H, then P(λ), on one qubit: the state is (1, λ)/√2, so E[ψ][2] √2 = E[λ].
+function _one_gate(λ)
+    qc = QCSym.Circuits.QuantumCircuit(name="one")
+    qr = QCSym.Circuits.add_qreg(qc, "q", 1)
+    QCSym.Circuits.add_gate(qc, QCSym.Gates.H_Gate, qubits_t=[qr[1]], step=1, is_treat_numeric_only=false)
+    QCSym.Circuits.add_gate(qc, QCSym.Gates.P_Gate, qubits_t=[qr[1]], step=2, is_treat_numeric_only=false)
+    sym = last(qc.gatecollection.collections[QCSym.Gates.P_Gate]).parameters["λ"]["sym"]
+    return SymbolicUtils.substitute(QCSym.Circuits.gcol2tree_chain_ket0(qc), Dict(sym => λ)), qc
+end
+
+# How a moment state averaged over the distribution d.
+_how(l, d) = only(h for (o, h) in l.averaged if isequal(o, Symbolics.unwrap(d)) ||
+                  (SymbolicUtils.isconst(o) && SymbolicUtils.unwrap_const(o) == d))
+
+# U(x')† U(x) on 2 qubits, U(x) = per layer H H, P(w x1) and P(w x2), CX P(w (π-x1)(π-x2)) CX,
+# one gate per step and every P gate with its own weight w_k, the same in U(x) and U(x').
+# Returns the circuit, x, x', w and the map of the P gates' λ to exp(± i angle).
+function _forward_backward(layers)
+    qc = QCSym.Circuits.QuantumCircuit(name="fb")
+    qr = QCSym.Circuits.add_qreg(qc, "q", 2)
+    x = [Symbolics.variable(Symbol("x", i)) for i in 1:2]
+    xp = [Symbolics.variable(Symbol("xp", i)) for i in 1:2]
+    w = [Symbolics.variable(Symbol("w", k)) for k in 1:3layers]
+    layer(l) = [(:H, 1, 0), (:H, 2, 0), (:P, 1, 3l - 2), (:P, 2, 3l - 1), (:CX, 2, 0), (:P, 2, 3l), (:CX, 2, 0)]
+    gates = reduce(vcat, layer.(1:layers))
+    angle(k, d) = w[k] * (k % 3 == 1 ? d[1] : k % 3 == 2 ? d[2] : (π - d[1]) * (π - d[2]))
+    outer = Dict()
+    step = 0
+    for (half, d, sign) in ((gates, x, 1), (reverse(gates), xp, -1)), (kind, q, k) in half
+        step += 1
+        if kind === :H
+            QCSym.Circuits.add_gate(qc, QCSym.Gates.H_Gate, qubits_t=[qr[q]], step=step, is_treat_numeric_only=false)
+        elseif kind === :CX
+            QCSym.Circuits.add_gate(qc, QCSym.Gates.CX_Gate, qubits_t=[qr[2]], qubits_c=[qr[1]], step=step)
+        else
+            QCSym.Circuits.add_gate(qc, QCSym.Gates.P_Gate, qubits_t=[qr[q]], step=step, is_treat_numeric_only=false)
+            λ = last(qc.gatecollection.collections[QCSym.Gates.P_Gate]).parameters["λ"]["sym"]
+            outer[λ] = exp(sign * 1im * angle(k, d))
+        end
+    end
+    return qc, x, xp, w, outer
+end
+
 @testset verbose=true "Simulation Tests" begin
     println("Running simulation tests...")
     C = QCSym.Circuits
@@ -213,7 +274,8 @@ end
             @test nv == nvalues
             l = S.LoweredState(1, Any[θ], [S.Summand(0, [S.GateRef([1], 1)], 1)], [ket], [2],
                                Union{Nothing, Matrix{ComplexF64}}[nothing], [1], f, nv, nothing, 0,
-                               Any[S._matrix_entries(M, 2)], Any[], Any[], Any[], Any[])
+                               Any[S._matrix_entries(M, 2)], Any[], Any[], Any[], Any[],
+                               Pair{Any, Symbol}[])
             @test S.evolve(l, [0.3]) ≈ [cos(0.3), sin(0.3)]
             ψθ = S.evolve(l, [θ]; backend=S.SymbolicBackend())
             @test isequal(ψθ, Any[Symbolics.unwrap(cos(θ)), Symbolics.unwrap(sin(θ))])
@@ -338,6 +400,312 @@ end
         # a distribution object passed in p
         ψo = S.evolve(lψ, Any[q[1:3]; Distributions.Normal(0.5, 0.1); q[5:6]]; backend=B)
         @test any(a -> a isa SymbolicUtils.BasicSymbolic && S._has_opaque(a), ψo)
+
+        # elements of symbolic arrays are parameters of their own, not the array
+        Symbolics.@variables ms[1:2] ss[1:2]
+        ms, ss = Symbolics.scalarize(ms), Symbolics.scalarize(ss)
+        la = S.lower_state(SymbolicUtils.substitute(ψt, Dict(Symbolics.unwrap(η[1]) => ms[2])),
+                           [x; ms[2]; η[2:3]]; gcol=qc)
+        @test S._is_numeric(la)
+        @test S.evolve(la, q) ≈ S.evolve(lψ, q)
+        lm = S.lower_state(SymbolicUtils.substitute(ψt, Dict(Symbolics.unwrap(η[1]) =>
+                                                             Distributions.Normal(ms[1], ss[1]))),
+                           [x; η[2:3]; ms[1]; ss[1]]; gcol=qc)
+        @test isempty(lm.free)
+        # ... and free symbols of their own when they are not parameters
+        lf = S.lower_state(SymbolicUtils.substitute(ψt, Dict(Symbolics.unwrap(η[1]) =>
+                                                             Distributions.Normal(ms[1], ss[1]))),
+                           [x; η[2:3]]; gcol=qc)
+        @test isequal(lf.free, Symbolics.unwrap.([ms[1], ss[1]]))
+        @test _numbers(S.evolve(lf, q[[1, 2, 3, 5, 6]]; backend=B),
+                       Distributions.Normal(ms[1], ss[1]) => t) ≈ ref(t, q[5], q[6])
+        ψa = S.evolve(lm, [q[[1, 2, 3, 5, 6]]; 0.5; 0.1]; backend=B)
+        Na = SymbolicUtils.substitute(Distributions.Normal(ms[1], ss[1]),
+                                      Dict(Symbolics.unwrap(ms[1]) => 0.5, Symbolics.unwrap(ss[1]) => 0.1))
+        @test _numbers(ψa, Na => t) ≈ ref(t, q[5], q[6])
+    end
+
+    @testset "moments: a variable in several gates" begin
+        qc, x, η, outer = ZZHelpers.zz_circuit(3, 1)
+        ψt = SymbolicUtils.substitute(C.gcol2tree_chain_ket0(qc), outer)
+        lψ = S.lower_state(ψt, vcat(x, η); gcol=qc)
+        Symbolics.@variables μ σ
+        N = Distributions.Normal(μ, σ)
+        # η1 is the weight of the P gate on every qubit: one variable in three gates
+        td = _subdist(ψt, η[1] => N)
+        params = vcat(x, η[2:3], [μ, σ])
+        q, μv, σv = rand(5), 0.3, 0.35
+        p = vcat(q, μv, σv)
+        ts, ws = _hermite_nodes(μv, σv, 60)
+        rψ, rρ = _averages(lψ, reduce(hcat, [vcat(q[1:3], t, q[4:5]) for t in ts]), ws)
+        # A P gate has the phases 0 and x_q η1, so E[ψ] expands into 2^3 chains; E[ψψ†] into
+        # 3^3 (phases -x_q, 0, x_q), or with fewer nodes than that it is conditioned on η1.
+        for (m, how1, n1, how2, n2) in [(40, :expanded, 8, :expanded, 27), (20, :expanded, 8, :conditioned, 20)]
+            lm = S.lower_mean(td, params; gcol=qc, quadrature=m)
+            l2 = S.lower_second_moment(td, params; gcol=qc, quadrature=m)
+            @test S._is_numeric(lm) && S._is_numeric(l2)
+            @test _how(lm, N) === how1 && length(lm.summands) == n1
+            @test _how(l2, N) === how2 && length(l2.summands) == n2
+            @test l2.n == 6
+            @test isapprox(S.evolve(lm, p), rψ; atol=1e-12)
+            Eρ = reshape(S.evolve(l2, p), 8, 8)
+            @test isapprox(Eρ, rρ; atol=1e-12)
+            @test LinearAlgebra.tr(Eρ) ≈ 1 && Eρ ≈ Eρ'
+        end
+        @test occursin("averaged over", sprint(show, S.lower_mean(td, params; gcol=qc)))
+        # few nodes: conditioned, and approximate
+        l6 = S.lower_mean(td, params; gcol=qc, quadrature=6)
+        @test _how(l6, N) === :conditioned && length(l6.summands) == 6
+        @test isapprox(S.evolve(l6, p), rψ; atol=1e-6)
+        # parameter sets as columns, each with its own data and distribution parameters
+        lm = S.lower_mean(td, params; gcol=qc)
+        P = [rand(5, 3); 0.3 .+ 0.1 .* rand(1, 3); 0.2 .+ 0.1 .* rand(1, 3)]
+        EP = S.evolve(lm, P)
+        for k in 1:3
+            tk, wk = _hermite_nodes(P[6, k], P[7, k], 60)
+            rk, _ = _averages(lψ, reduce(hcat, [vcat(P[1:3, k], t, P[4:5, k]) for t in tk]), wk)
+            @test isapprox(EP[:, k], rk; atol=1e-12)
+        end
+        # an operator applied to an input state; the second moment reads vec(ρ0)
+        Ut = SymbolicUtils.substitute(C.gcol2tree_chain(qc), outer)
+        lU = S.lower_state(Ut, vcat(x, η); gcol=qc)
+        ψ0 = LinearAlgebra.normalize(rand(ComplexF64, 8))
+        rψ0, rρ0 = _averages(lU, reduce(hcat, [vcat(q[1:3], t, q[4:5]) for t in ts]), ws; ψ0=ψ0)
+        @test isapprox(S.evolve(ψ0, S.lower_mean(_subdist(Ut, η[1] => N), params; gcol=qc), p), rψ0; atol=1e-12)
+        l2U = S.lower_second_moment(_subdist(Ut, η[1] => N), params; gcol=qc)
+        @test isapprox(reshape(S.evolve(vec(ψ0 * ψ0'), l2U, p), 8, 8), rρ0; atol=1e-12)
+        # limits
+        @test_throws ArgumentError S.lower_mean(td, params; gcol=qc, max_summands=5)
+        @test_throws ArgumentError S.lower_mean(td, params; gcol=qc, quadrature=0)
+    end
+
+    @testset "moments: distributions through expressions" begin
+        qc, x, η, outer = ZZHelpers.zz_circuit(3, 1)
+        ψt = SymbolicUtils.substitute(C.gcol2tree_chain_ket0(qc), outer)
+        lψ = S.lower_state(ψt, vcat(x, η); gcol=qc)
+        Symbolics.@variables θ σb ζa ζb ζc
+        # distributions whose parameters are expressions in the data and in θ ...
+        Na = Distributions.Normal(0.5 * x[1] + θ, 0.3)
+        Nb = Distributions.Normal(θ^2, σb)
+        Nc = Distributions.Normal(0.2, 0.4)
+        # ... entering the gates through expressions: written with real stand-ins ζ, as a
+        # distribution takes no arithmetic, and substituted
+        hz = SymbolicUtils.substitute(ψt, Dict(Symbolics.unwrap.(η) .=>
+                                               Symbolics.unwrap.([sin(ζc), ζa^2, 2ζb + x[2]])))
+        td = _subdist(hz, ζa => Na, ζb => Nb, ζc => Nc)
+        params = vcat(x, [θ, σb])
+        lm = S.lower_mean(td, params; gcol=qc)
+        l2 = S.lower_second_moment(td, params; gcol=qc)
+        @test S._is_numeric(lm) && S._is_numeric(l2)
+        # D_a^2 of a Normal: exact; 2 D_b + x2: the cf; sin(D_c) in three gates: conditioned
+        for l in (lm, l2)
+            @test _how(l, Na) === :gaussian && _how(l, Nb) === :cf && _how(l, Nc) === :conditioned
+        end
+        for (θv, σbv) in ((0.4, 0.25), (-0.2, 0.4))
+            # the brute-force reference converges slowly for large phases such as
+            # D_a^2 (π - x1)(π - x2), so the data stay in [1, 2]
+            xv = 1 .+ rand(3)
+            ta, wa = _hermite_nodes(0.5 * xv[1] + θv, 0.3, 80)
+            tb, wb = _hermite_nodes(θv^2, σbv, 40)
+            tc, wc = _hermite_nodes(0.2, 0.4, 40)
+            grid = vec(collect(Iterators.product(1:80, 1:40, 1:40)))
+            P = reduce(hcat, [[xv; sin(tc[k]); ta[i]^2; 2tb[j] + xv[2]] for (i, j, k) in grid])
+            rψ, rρ = _averages(lψ, P, [wa[i] * wb[j] * wc[k] for (i, j, k) in grid])
+            @test isapprox(S.evolve(lm, [xv; θv; σbv]), rψ; atol=1e-10)
+            @test isapprox(reshape(S.evolve(l2, [xv; θv; σbv]), 8, 8), rρ; atol=1e-10)
+        end
+        # with θ and σb not parameters, the moments are expressions in them
+        ls = S.lower_mean(td, x; gcol=qc)
+        @test !S._is_numeric(ls) && isequal(Set(ls.free), Set(Symbolics.unwrap.([θ, σb])))
+        xv = rand(3)
+        @test _numbers(S.evolve(ls, xv; backend=S.SymbolicBackend()), θ => 0.4, σb => 0.25) ≈
+              S.evolve(lm, [xv; 0.4; 0.25])
+    end
+
+    @testset "moments: a derivative" begin
+        qc, x, η, outer = ZZHelpers.zz_circuit(3, 1)
+        Symbolics.@variables μ σ
+        N = Distributions.Normal(μ, σ)
+        ψ, dψ = ZZHelpers.derivative_two_loops(C.gcol2tree_chain_ket0(qc), qc, outer, η[1])
+        params = vcat(x, η[1], η[3], [μ, σ])
+        # η2 random, η1 not: E[dψ/dη1] = dE[ψ]/dη1, one summand per gate that depends on η1
+        ld = S.lower_mean(_subdist(dψ, η[2] => N), params; gcol=qc)
+        lm = S.lower_mean(_subdist(ψ, η[2] => N), params; gcol=qc)
+        @test length(ld.summands) == 3
+        p = vcat(rand(5), 0.4, 0.3)
+        h = 1e-6
+        e = zeros(7); e[4] = 1
+        @test isapprox(S.evolve(ld, p), (S.evolve(lm, p .+ h .* e) - S.evolve(lm, p .- h .* e)) / 2h;
+                       atol=1e-8)
+        @test_throws ArgumentError S.lower_second_moment(_subdist(dψ, η[2] => N), params; gcol=qc)
+    end
+
+    @testset "moments: characteristic functions and Gauss rules" begin
+        Dist = Distributions
+        Symbolics.@variables c ζ a b
+        Eλ(l, p) = S.evolve(l, p)[2] * sqrt(2)
+        # E[exp(i c D)] = cf(c), also for c = 0, where the closed forms of Uniform and
+        # Logistic are 0/0 (their cf comes from Distributions.cf at run time)
+        tcf, qcf = _one_gate(exp(1im * c * ζ))
+        for d in [Dist.Normal(0.3, 0.7), Dist.Laplace(0.3, 0.7), Dist.Cauchy(0.3, 0.7), Dist.Exponential(0.7),
+                  Dist.Gamma(2.5, 0.7), Dist.Chisq(3.0), Dist.Uniform(-0.4, 0.9), Dist.Logistic(0.3, 0.7),
+                  Dist.TDist(4.0)]
+            l = S.lower_mean(_subdist(tcf, ζ => d), [c]; gcol=qcf)
+            @test _how(l, d) === :cf
+            @test all(cv -> isapprox(Eλ(l, [cv]), Dist.cf(d, cv); atol=1e-14), (1.3, -0.6, 0.0))
+        end
+        # symbolic parameters, which Distributions.jl builds for Normal and Uniform
+        for (d, dv) in [(Dist.Normal(a, b), Dist.Normal(-0.4, 0.9)), (Dist.Uniform(a, b), Dist.Uniform(-0.4, 0.9))]
+            l = S.lower_mean(_subdist(tcf, ζ => d), [c, a, b]; gcol=qcf)
+            @test S._is_numeric(l)
+            @test all(cv -> isapprox(Eλ(l, [cv, -0.4, 0.9]), Dist.cf(dv, cv); atol=1e-14), (1.3, 0.0))
+        end
+        # a quadratic phase of a Normal: exact
+        tq, qq = _one_gate(exp(1im * (c * ζ^2 + ζ)))
+        l = S.lower_mean(_subdist(tq, ζ => Dist.Normal(a, b)), [c, a, b]; gcol=qq)
+        @test _how(l, Dist.Normal(a, b)) === :gaussian
+        @test isapprox(Eλ(l, [1.3, 0.3, 0.7]), Dist.expectation(t -> cis(1.3t^2 + t), Dist.Normal(0.3, 0.7));
+                       atol=1e-9)
+        # The Gauss rules integrate polynomials exactly: λ = c D is not a phase, so it is
+        # integrated by the rule, E[λ] = c E[D], and the second moment holds |λ|^2 = c^2 D^2.
+        # As an explicit matrix diag(1, λ): P's leaf, a symbolic function of a number, refuses
+        # the argument c * Normal(0.3, 0.7), which is not a number.
+        H = SymbolicUtils.Const{SymbolicUtils.SymReal}(ComplexF64[1 1; 1 -1] / sqrt(2))
+        hp(λ) = QCSym.:⊙(QCSym.GateOn(1, (1,))(Any[1 0; 0 Symbolics.unwrap(λ)]),
+                         QCSym.:⊙(QCSym.GateOn(1, (1,))(H), QCSym.ket0(1)))
+        for d in [Dist.Normal(0.3, 0.7), Dist.Uniform(-0.4, 0.9), Dist.Exponential(0.7), Dist.Laplace(0.3, 0.7),
+                  Dist.Gamma(2.5, 0.7), Dist.Gamma(0.6, 0.7), Dist.Chisq(3.0), Dist.Beta(2.0, 3.0),
+                  Dist.Beta(0.5, 0.5)]
+            tlin = hp(_subdist(c * ζ, ζ => d))
+            l = S.lower_mean(tlin, [c]; quadrature=5)
+            l2 = S.lower_second_moment(tlin, [c]; quadrature=5)
+            @test _how(l, d) === :quadrature && _how(l2, d) === :quadrature
+            @test Eλ(l, [1.3]) ≈ 1.3 * Dist.mean(d)
+            @test 2 * reshape(S.evolve(l2, [1.3]), 2, 2)[2, 2] ≈ 1.3^2 * (Dist.var(d) + Dist.mean(d)^2)
+        end
+        # and converge for a smooth function, slower for long tails
+        tsin, qsin = _one_gate(exp(1im * c * sin(ζ)))
+        for (d, tol) in [(Dist.Normal(0.3, 0.7), 1e-10), (Dist.Uniform(-0.4, 0.9), 1e-10),
+                         (Dist.Beta(2.0, 3.0), 1e-10), (Dist.Exponential(0.7), 1e-6),
+                         (Dist.Laplace(0.3, 0.7), 1e-6), (Dist.Gamma(0.6, 0.7), 1e-6)]
+            l = S.lower_mean(_subdist(tsin, ζ => d), [c]; gcol=qsin)
+            @test _how(l, d) === :quadrature
+            @test isapprox(Eλ(l, [1.3]), Dist.expectation(t -> cis(1.3 * sin(t)), d); atol=tol)
+        end
+        # no closed form and no Gauss rule
+        err = try S.lower_mean(_subdist(tsin, ζ => Dist.TDist(4.0)), [c]; gcol=qsin); nothing catch e; e end
+        @test err isa ArgumentError && occursin("Gauss rule", sprint(showerror, err))
+        # a random coefficient
+        mul = SymbolicUtils.term(*, Symbolics.unwrap(Dist.Normal(a, b)), _subdist(tcf, ζ => 0.3);
+                                 type=SymbolicUtils.SymReal, shape=(1:2, 1:2))
+        err = try S.lower_mean(mul, [c, a, b]; gcol=qcf); nothing catch e; e end
+        @test err isa ArgumentError && occursin("coefficients", sprint(showerror, err))
+    end
+
+    @testset "moments: random variables are those lower_state found" begin
+        qc, x, η, outer = ZZHelpers.zz_circuit(3, 1)
+        ψt = SymbolicUtils.substitute(C.gcol2tree_chain_ket0(qc), outer)
+        lψ = S.lower_state(ψt, vcat(x, η); gcol=qc)
+        Symbolics.@variables ma mc
+        td = _subdist(ψt, η[2] => Distributions.Normal(ma, 0.3), η[3] => Distributions.Normal(mc, 0.3))
+        params = vcat(x, η[1], [ma, mc])
+        q = rand(4)
+        # equal means for the two: still two independent variables
+        ts, ws = _hermite_nodes(0.5, 0.3, 30)
+        grid = vec(collect(Iterators.product(1:30, 1:30)))
+        _, rρ = _averages(lψ, reduce(hcat, [[q; ts[i]; ts[j]] for (i, j) in grid]), [ws[i] * ws[j] for (i, j) in grid])
+        l2 = S.lower_second_moment(td, params; gcol=qc)
+        @test isapprox(reshape(S.evolve(l2, [q; 0.5; 0.5]), 8, 8), rρ; atol=1e-12)
+        # SymbolicBackend shows both as Normal(0.5, 0.3) and warns about it
+        ld = S.lower_state(td, params; gcol=qc)
+        @test_logs (:warn, r"Distinct random variables") S.evolve(ld, [q; 0.5; 0.5]; backend=S.SymbolicBackend())
+        @test_logs S.evolve(ld, [q; 0.5; 0.6]; backend=S.SymbolicBackend())
+    end
+
+    @testset "expectation values: a forward-backward circuit" begin
+        qc, x, xp, w, outer = _forward_backward(2)
+        ψt = SymbolicUtils.substitute(C.gcol2tree_chain_ket0(qc), outer)
+        lψ = S.lower_state(ψt, vcat(x, xp, w); gcol=qc)
+        q, qp, wv = rand(2), rand(2), 0.5 .+ rand(6)
+        # without random variables: |⟨00|ψ⟩|², and 1 for x = x'
+        l0 = S.lower_probability(ψt, vcat(x, xp, w); gcol=qc)
+        @test l0.method === :doubled && l0.state.n == 4
+        @test S.expectation(l0, vcat(q, qp, wv)) ≈ abs2(S.evolve(lψ, vcat(q, qp, wv))[1])
+        @test S.expectation(l0, vcat(q, q, wv)) ≈ 1
+        # three weights random, each in a gate of both halves
+        Symbolics.@variables μ[1:3] σ[1:3]
+        μ, σ = Symbolics.scalarize(μ), Symbolics.scalarize(σ)
+        pick = [1, 3, 5]
+        Ns = [Distributions.Normal(m, s) for (m, s) in zip(μ, σ)]
+        td = _subdist(ψt, (w[pick] .=> Ns)...)
+        rest = setdiff(1:6, pick)
+        params = vcat(x, xp, w[rest], μ, σ)
+        μv, σv = wv[pick], [0.3, 0.2, 0.25]
+        p = vcat(q, qp, wv[rest], μv, σv)
+        ls = S.lower_probability(td, params; gcol=qc)
+        ld = S.lower_probability(td, params; gcol=qc, method=:doubled)
+        # the cut is in the middle, every weight in one fused gate, one chain of 4n qubits
+        @test ls.method === :split && ls.cut == 14 && ls.state.n == 8
+        @test length(ls.state.summands) == 1 && all(_how(ls.state, N) === :cf for N in Ns)
+        @test occursin("two copies, cut after gate 14 of 28", sprint(show, ls))
+        # the doubled circuit expands each weight: 3 terms per gate, 3² per weight
+        @test ld.method === :doubled && length(ld.state.summands) == 9^3
+        @test all(_how(ld.state, N) === :expanded for N in Ns)
+        vs = S.expectation(ls, p)
+        @test vs isa Float64
+        @test vs ≈ S.expectation(ld, p) atol=1e-12
+        # Gauss–Hermite over the three weights
+        nodes = [_hermite_nodes(μv[k], σv[k], 30) for k in 1:3]
+        cols, ws = Vector{Float64}[], Float64[]
+        for i in 1:30, j in 1:30, k in 1:30
+            wk = copy(wv)
+            wk[pick] .= (nodes[1][1][i], nodes[2][1][j], nodes[3][1][k])
+            push!(cols, vcat(q, qp, wk))
+            push!(ws, nodes[1][2][i] * nodes[2][2][j] * nodes[3][2][k])
+        end
+        @test vs ≈ sum(ws .* abs2.(S.evolve(lψ, reduce(hcat, cols))[1, :])) atol=1e-10
+        @test S.expectation(ls, vcat(q, q, wv[rest], μv, σv)) ≈ 1
+        # the probabilities of all outcomes add up to 1
+        @test sum(S.expectation(S.lower_probability(td, params; gcol=qc, outcome=k), p) for k in 0:3) ≈ 1
+        # an observable, both ways, and against the second moment
+        A = rand(ComplexF64, 4, 4)
+        O = A + A'
+        es = S.lower_expectation(td, params, O; gcol=qc)
+        ed = S.lower_expectation(td, params, O; gcol=qc, method=:doubled)
+        @test es.method === :split && occursin("⟨O⟩", sprint(show, es))
+        Eρ = reshape(S.evolve(S.lower_second_moment(td, params; gcol=qc), p), 4, 4)
+        @test S.expectation(es, p) ≈ real(LinearAlgebra.tr(O * Eρ)) atol=1e-12
+        @test S.expectation(ed, p) ≈ real(LinearAlgebra.tr(O * Eρ)) atol=1e-12
+        @test S.expectation(S.lower_expectation(td, params, A; gcol=qc), p) ≈ LinearAlgebra.tr(A * Eρ) atol=1e-12
+        # parameter sets as columns
+        P = repeat(p, 1, 4)
+        P[end-2:end, :] .= [0.0 0.1 0.5 2.0; 0.0 0.2 0.5 2.0; 0.0 0.3 0.5 2.0]
+        @test S.expectation(ls, P) ≈ [S.expectation(ld, P[:, k]) for k in 1:4] atol=1e-12
+        @test S.expectation(ls, P[:, 1]) ≈ abs2(S.evolve(lψ, vcat(q, qp, wv))[1])
+        # every weight random: only the two copies stay one chain
+        Symbolics.@variables μa[1:6] σa[1:6]
+        μa, σa = Symbolics.scalarize(μa), Symbolics.scalarize(σa)
+        tall = _subdist(ψt, (w .=> [Distributions.Normal(m, s) for (m, s) in zip(μa, σa)])...)
+        la = S.lower_probability(tall, vcat(x, xp, μa, σa); gcol=qc)
+        @test la.method === :split && length(la.state.summands) == 1
+        @test_throws ArgumentError S.lower_probability(tall, vcat(x, xp, μa, σa); gcol=qc, method=:doubled)
+        @test S.expectation(la, vcat(q, qp, wv, zeros(6))) ≈ abs2(S.evolve(lψ, vcat(q, qp, wv))[1])
+        # an operator applied to an input state
+        Ut = _subdist(SymbolicUtils.substitute(C.gcol2tree_chain(qc), outer), (w[pick] .=> Ns)...)
+        ψ0 = LinearAlgebra.normalize(rand(ComplexF64, 4))
+        us = S.lower_probability(Ut, params; gcol=qc, ψ0=ψ0, outcome=2)
+        ud = S.lower_probability(Ut, params; gcol=qc, ψ0=ψ0, outcome=2, method=:doubled)
+        @test us.method === :split && us.input !== nothing
+        @test S.expectation(us, p) ≈ S.expectation(ud, p) atol=1e-12
+        # what it does not take
+        @test_throws ArgumentError S.lower_probability(Ut, params; gcol=qc)
+        @test_throws ArgumentError S.lower_probability(td, params; gcol=qc, ψ0=ψ0)
+        @test_throws ArgumentError S.lower_probability(td, params; gcol=qc, outcome=4)
+        @test_throws ArgumentError S.lower_probability(td, params; gcol=qc, method=:other)
+        @test_throws DimensionMismatch S.lower_expectation(td, params, rand(2, 2); gcol=qc)
+        zq, zx, zη, zouter = ZZHelpers.zz_circuit(3, 1)
+        _, dψ = ZZHelpers.derivative_two_loops(C.gcol2tree_chain_ket0(zq), zq, zouter, zη[1])
+        @test_throws ArgumentError S.lower_probability(dψ, vcat(zx, zη); gcol=zq)
     end
 
     @testset "LENSBackend without LENS" begin

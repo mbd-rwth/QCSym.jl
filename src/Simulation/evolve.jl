@@ -46,7 +46,11 @@ parameter's own symbol keeps it symbolic) or values that are not numbers, such a
 distribution from Distributions.jl, and so may the gate matrices left in the tree: e.g.
 `Distributions.Normal(μ, σ)` substituted for a parameter, with symbols `μ` and `σ` that are
 not parameters. Such a value is one random variable: the same value is the same variable
-wherever it occurs, in the tree, in `p` or in the state.
+wherever it occurs, in the tree, in `p` or in the state. The variables of the tree are those
+[`lower_state`](@ref) found, and the result shows them with the parameters' values
+substituted. Two of them that become equal that way (`Normal(m1, σ)` and `Normal(m2, σ)`
+for `m1 == m2`) look like one in the result, which warns about it;
+[`lower_mean`](@ref) and [`lower_second_moment`](@ref) keep them apart.
 
 It evaluates the gates from the expressions [`lower_state`](@ref) keeps, not from the
 generated functions, so it runs every `LoweredState`, also those the numeric backends
@@ -317,7 +321,8 @@ function _evolve_one!(ψ, ls::LoweredState, p, ws::_SymbolicWorkspace, ::Symboli
         end
     end
     # put the values that are not numbers back in place of their placeholders
-    restore = Dict{Any, Any}(ph => v for (v, ph) in hidden.placeholder)
+    restore = hidden.restore
+    _warn_merged(restore)
     for (k, a) in zip(eachindex(ψ), acc)
         ψ[k] = a isa SymbolicUtils.BasicSymbolic && !isempty(restore) ?
             _amplitude(SymbolicUtils.substitute(a, restore; fold=Val(false))) : a
@@ -338,26 +343,37 @@ function _amplitude(x)
 end
 
 # What to substitute into the slot entries and coefficients for the parameter vector p: the
-# parameters' values, with every value that is not a number hidden behind a placeholder. The
-# hidden values of the LoweredState get the parameters substituted too, and those that become
-# equal to each other or to one in p become one variable.
+# parameters' values, with every value that is not a number hidden behind a placeholder.
+# The hidden values of the LoweredState keep their placeholders, so they stay the variables
+# lower_state found, and are put back with the parameters substituted. A value in p is the
+# variable of an equal value of the LoweredState (as lowered), or a new one.
 function _parameter_substitutions(ls::LoweredState, p, hidden::_OpaqueTable)
     values = Dict{Any, Any}()
-    subs = Dict{Any, Any}()
     for (s, v) in zip(ls.params, p)
         s = Symbolics.unwrap(s)
         v = _symbolic_value(v)
-        isequal(s, v) && continue
-        values[s] = v
-        subs[s] = _hide_opaque(v, hidden)
+        isequal(s, v) || (values[s] = v)
     end
     for (o, ph) in zip(ls.opaque, ls.placeholders)
         # without folding, a distribution with numbers for its parameters stays a term
-        isempty(values) || (o = SymbolicUtils.substitute(o, values; fold=Val(false)))
-        rep = _placeholder!(hidden, o, ph)
-        isequal(rep, ph) || (subs[ph] = rep)
+        _placeholder!(hidden, o, ph;
+                      value=isempty(values) ? o : SymbolicUtils.substitute(o, values; fold=Val(false)))
     end
-    return subs
+    return Dict{Any, Any}(s => _hide_opaque(v, hidden) for (s, v) in values)
+end
+
+# Distinct random variables that the parameters made equal cannot be told apart in the result.
+function _warn_merged(restore)
+    length(restore) > 1 || return nothing
+    seen = Dict{Any, Int}()
+    for v in values(restore)
+        seen[v] = get(seen, v, 0) + 1
+    end
+    merged = [v for (v, k) in seen if k > 1]
+    isempty(merged) || @warn("Distinct random variables became equal for these parameters: " *
+        "$(join(string.(merged), ", ")). The symbolic state cannot tell them apart; " *
+        "lower_mean and lower_second_moment keep them apart.", maxlog=1)
+    return nothing
 end
 
 _evaluate(e, subs) = e isa SymbolicUtils.BasicSymbolic ?

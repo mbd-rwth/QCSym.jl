@@ -65,6 +65,10 @@ struct LoweredState{FM, FC}
     opaque::Vector{Any}
     # the symbols the slots and coefficients depend on that are not parameters
     free::Vector{Any}
+    # For the states of lower_mean and lower_second_moment, every random variable they
+    # averaged over (the distribution as lower_state found it) and how: :cf, :gaussian,
+    # :quadrature, :expanded or :conditioned. Empty for every other state.
+    averaged::Vector{Pair{Any, Symbol}}
 end
 
 _reads_input(ls::LoweredState) = any(s -> s.start == 0, ls.summands)
@@ -78,6 +82,8 @@ function Base.show(io::IO, ls::LoweredState)
           " parametric")
     _reads_input(ls) && print(io, ", applied to an input state")
     _is_numeric(ls) || print(io, ", symbolic only")
+    isempty(ls.averaged) ||
+        print(io, ", averaged over ", join(("$(o) ($(how))" for (o, how) in ls.averaged), ", "))
     print(io, ")")
 end
 
@@ -102,7 +108,9 @@ depend on nothing else. Whatever else they hold is kept for [`SymbolicBackend`](
 only it can evolve the result: symbols that are not parameters, and values that are not
 numbers, such as a distribution from Distributions.jl substituted for a parameter
 (`Distributions.Normal(μ, σ)`). Such a value is one random variable: the same value is the
-same variable wherever it occurs.
+same variable wherever it occurs, and different values are independent variables, also if
+the parameters make them equal (`Normal(m1, σ)` and `Normal(m2, σ)` for `m1 == m2`).
+[`lower_mean`](@ref) and [`lower_second_moment`](@ref) average over them.
 
 Gate leaves left in a gate matrix by the substitutions before are filled in from `gcol`, the
 gate collection (or circuit) the tree was built from. These are a parametric gate's call such
@@ -118,15 +126,21 @@ function lower_state(tree, params; gcol=nothing)
     isempty(terms) && throw(ArgumentError("the tree has no summands"))
     allequal(t.start === nothing for t in terms) ||
         _cannot_lower(root, "a sum of operators and states")
-    n = _register_size(terms)
+    return _lower(terms, params, gcol === nothing ? nothing : _gates_by_name(gcol))
+end
 
+# The LoweredState of a flat sum of gate chains (`_Term`s, all operators or all states).
+# Gate matrices that are the same object share a slot. `averaged` is what lower_mean and
+# lower_second_moment record about the random variables they averaged over.
+function _lower(terms, params, gates_by_name; averaged=Pair{Any, Symbol}[])
+    n = _register_size(terms)
     paramset = Set{Any}(Symbolics.unwrap(p) for p in params)
-    gates_by_name = gcol === nothing ? nothing : _gates_by_name(gcol)
 
     slots = IdDict{Any, Int}()
     slot_dims = Int[]
     slot_exprs = Any[]
     coeff_exprs = Any[]
+    coeff_index = Dict{Any, Int}()
     kets = QCSym.BasisKet[]
     summands = Summand[]
     # every summand of a derivative repeats the circuit's gates, so share their qubit lists
@@ -146,8 +160,10 @@ function lower_state(tree, params; gcol=nothing)
         end
         coeff = 0
         if !_isone(t.coeff)
-            coeff = something(findfirst(c -> isequal(c, t.coeff), coeff_exprs), 0)
-            coeff == 0 && (push!(coeff_exprs, t.coeff); coeff = length(coeff_exprs))
+            coeff = get!(coeff_index, t.coeff) do
+                push!(coeff_exprs, t.coeff)
+                length(coeff_exprs)
+            end
         end
         start = 0
         if t.start !== nothing
@@ -200,7 +216,7 @@ function lower_state(tree, params; gcol=nothing)
                         param_slots, matrix_values, nvalues, coeff_values, length(coeff_exprs),
                         param_entries, coeff_hidden,
                         Any[hidden.placeholder[o] for o in hidden.values], copy(hidden.values),
-                        sort!(collect(Any, free); by=string))
+                        sort!(collect(Any, free); by=string), averaged)
 end
 
 # The out-of-place function of `build_function`: called with a parameter vector, it returns
@@ -362,6 +378,11 @@ end
 
 # Every free symbol of x, looking inside array-valued constants: a parametric gate
 # substitutes in as a matrix of symbolic entries (cf. QCSym._leaf_has_vars).
+# An element of a symbolic array, `m[1]` from `@variables m[1:3]` and `scalarize`: a variable
+# of its own, as for Symbolics.get_variables and build_function, not a call on the array `m`.
+_is_array_element(x) = SymbolicUtils.iscall(x) && SymbolicUtils.operation(x) === getindex &&
+                       SymbolicUtils.issym(first(SymbolicUtils.arguments(x)))
+
 function _free_symbols!(out, x, seen::IdDict)
     haskey(seen, x) && return out
     seen[x] = true
@@ -370,7 +391,9 @@ function _free_symbols!(out, x, seen::IdDict)
     elseif x isa AbstractArray
         foreach(e -> _free_symbols!(out, e, seen), x)
     elseif x isa SymbolicUtils.BasicSymbolic
-        if SymbolicUtils.iscall(x)
+        if _is_array_element(x)
+            push!(out, x)
+        elseif SymbolicUtils.iscall(x)
             foreach(a -> _free_symbols!(out, a, seen), SymbolicUtils.arguments(x))
         elseif SymbolicUtils.isconst(x)
             _free_symbols!(out, SymbolicUtils.unwrap_const(x), seen)
@@ -392,7 +415,7 @@ function _unresolved(M, paramset)
     function walk(x)
         haskey(seen, x) && return
         seen[x] = true
-        if x isa SymbolicUtils.BasicSymbolic && SymbolicUtils.iscall(x)
+        if x isa SymbolicUtils.BasicSymbolic && SymbolicUtils.iscall(x) && !_is_array_element(x)
             op = SymbolicUtils.operation(x)
             if op isa SymbolicUtils.BasicSymbolic || op isa Symbolics.Differential
                 push!(out, x)
@@ -425,7 +448,7 @@ function _resolve_leaves(M, paramset, gates_by_name)
             left = _unresolved(M, paramset)
         end
     end
-    any(SymbolicUtils.iscall, left) && _throw_unresolved(M, left)
+    any(x -> SymbolicUtils.iscall(x) && !_is_array_element(x), left) && _throw_unresolved(M, left)
     return M
 end
 
@@ -472,23 +495,29 @@ _fold(x) = x isa SymbolicUtils.BasicSymbolic ?
 # distribution. So SymbolicBackend computes with a placeholder symbol in its place and puts
 # the value back at the end. Equal values share one placeholder: they are one variable.
 struct _OpaqueTable
-    placeholder::Dict{Any, Any}   # value => placeholder
+    placeholder::Dict{Any, Any}   # key => placeholder
     values::Vector{Any}           # in the order they were met
+    restore::Dict{Any, Any}       # placeholder => what to put back in its place
 end
 
-_OpaqueTable() = _OpaqueTable(Dict{Any, Any}(), Any[])
+_OpaqueTable() = _OpaqueTable(Dict{Any, Any}(), Any[], Dict{Any, Any}())
 
 Base.isempty(t::_OpaqueTable) = isempty(t.values)
 
-# The placeholder of `value`, `ph` (or a new one) if it has none yet.
-function _placeholder!(t::_OpaqueTable, value, ph=nothing)
-    existing = get(t.placeholder, value, nothing)
+# The placeholder of `key`, `ph` (or a new one) if it has none yet; it is put back as `value`.
+function _placeholder!(t::_OpaqueTable, key, ph=nothing; value=key)
+    existing = get(t.placeholder, key, nothing)
     existing === nothing || return existing
     ph === nothing && (ph = Symbolics.unwrap(Symbolics.variable(gensym(:opaque))))
-    t.placeholder[value] = ph
-    push!(t.values, value)
+    t.placeholder[key] = ph
+    push!(t.values, key)
+    t.restore[ph] = value
     return ph
 end
+
+# Functions that take a distribution as an argument and return a number, such as the
+# characteristic function lower_mean evaluates at run time: their calls are not opaque.
+_takes_distribution(_) = false
 
 # The innermost subexpression that is not a number: a constant holding one, or a call whose
 # symtype says so (`Normal(μ, σ)` has symtype `Normal{Real}`). A product with one has symtype
@@ -514,7 +543,7 @@ function _opaque_subterms!(out, x, seen::IdDict)
         elseif SymbolicUtils.isconst(x)
             v = SymbolicUtils.unwrap_const(x)
             v isa AbstractArray && _opaque_subterms!(out, v, seen)
-        elseif SymbolicUtils.iscall(x)
+        elseif SymbolicUtils.iscall(x) && !_takes_distribution(SymbolicUtils.operation(x))
             foreach(a -> _opaque_subterms!(out, a, seen), SymbolicUtils.arguments(x))
         end
     end
