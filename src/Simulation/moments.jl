@@ -8,12 +8,26 @@
 # E[G] is exact when G's entries are sums of c exp(i(αD² + βD)) with c, α, β free of D:
 # from the characteristic function φ(β) = E[exp(iβD)] if every α is 0, and for a Normal D
 # also otherwise (a Gaussian integral). Else it is a Gauss rule over D. A variable in several
-# gates is expanded into such terms (one chain per combination of terms) or conditioned on
-# (one chain per quadrature node).
+# gates is expanded into such terms (one chain per combination of terms), matched (one chain
+# per distinct total phase, see below) or conditioned on (one chain per quadrature node).
+#
+# The distinct-frequency rule ("matched"): with gates G_i(D) = Σ_k M_ik exp(i(α_k D² + β_k D)),
+# the chain is a sum over the choices of one term per gate, k_1 ⋯ k_r of them, but as a
+# function of D it is Σ_{f ∈ F} A_f exp(i(α_f D² + β_f D)) with the frequencies F the distinct
+# sums of one phase per gate. Evaluating the whole chain at |F| nodes x_j with weights that
+# integrate every exp(i(α_f D² + β_f D)) exactly, Σ_j w_j exp(i(α_f x_j² + β_f x_j)) =
+# E[exp(i(α_f D² + β_f D))], gives E[chain] exactly with |F| chains. E.g. a weight in m gates
+# exp(iDc) has 2^m choices but m + 1 frequencies 0, c, …, mc. The frequencies, and so the
+# weights, usually depend on the parameters: then the weights are solved at run time. Which
+# sums are distinct is decided when lowering, from their expanded coefficients: equal up to
+# frequency_tol (relative), so that sums that differ by rounding, or by more if the user
+# allows it, are one frequency. Parameter values cannot change the number of chains.
 
 """
-    lower_mean(tree, params; gcol=nothing, quadrature=40, max_summands=10_000) -> LoweredState
-    lower_mean(lowered::LoweredState; quadrature=40, max_summands=10_000) -> LoweredState
+    lower_mean(tree, params; gcol=nothing, quadrature=40, max_summands=10_000,
+               frequency_rule=true, frequency_tol=1e-12) -> LoweredState
+    lower_mean(lowered::LoweredState; quadrature=40, max_summands=10_000,
+               frequency_rule=true, frequency_tol=1e-12) -> LoweredState
 
 The expected state E[ψ] of a statevector-like `tree` with random variables, prepared for
 [`evolve!`](@ref) as [`lower_state`](@ref) prepares ψ itself: it takes the same `tree`,
@@ -34,9 +48,55 @@ The expectation is taken gate by gate, not over the amplitudes:
   (`cos`, `sin`, `exp(i…)` of `a D + b`): `:cf`, from the characteristic function; and for
   a `Normal` also with phases quadratic in it: `:gaussian`. Otherwise it is a Gauss rule with
   `quadrature` nodes: `:quadrature`.
-* A variable in several gates is expanded exactly into the terms of its gates if that makes
-  at most `quadrature` chains (`:expanded`); otherwise the result is a weighted sum of one
-  chain per quadrature node (`:conditioned`).
+* A variable in several gates makes the chain of gates a sum of terms, one per choice of a
+  term `M exp(i(α D² + β D))` in each of its gates, each with the sum of their phases. If the
+  expectations of these phases are exact as above, so is either of two ways to average it:
+  expanding the chain into its terms, one chain per choice (`:expanded`), or, with
+  `frequency_rule`, evaluating the whole chain at one node per *distinct* sum of phases,
+  with weights that make every such phase's expectation exact (`:matched`). The one with
+  fewer chains is taken if it makes at most `quadrature` of them. Otherwise the result is a
+  weighted sum of one chain per Gauss node, `quadrature` of them (`:conditioned`), which is
+  approximate.
+
+The matched rule pays off when sums of phases coincide: a weight `D` in `m` gates
+`exp(i D c)` has 2^m choices but only the m + 1 sums 0, c, …, mc, and a weight in the P gates
+of `d` features `x_q`, each in two layers, 4^d choices but 3^d sums `Σ k_q x_q` (k_q = 0, 1,
+2).
+
+Which sums are equal is decided when lowering, by their coefficients: each sum, expanded, is
+a sum of numeric coefficients times monomials in the symbols (`(π - x1) * x2` is
+`π x2 - x1 x2`), and two sums are one if every coefficient differs by at most
+`frequency_tol` times the largest magnitude of that monomial's coefficient among the sums.
+The default `1e-12` makes one only of sums that differ by rounding (`0.1 + 0.2` and `0.3`)
+or are the same value written in two ways. A larger value also merges sums that are close
+but not equal, e.g. the angles `1.0 c D` and `1.001 c D`: fewer chains, but no longer exact,
+with an error of about `frequency_tol` times the largest phase (in radians, where the
+distribution has its mass). `0` merges only equal coefficients. Closeness that depends on
+the values of the parameters cannot reduce the chains, which are fixed when lowering: `x1`
+and `x2`, or `x1` and `1.0001 x1 + 1e-9 x2`, stay two sums however close the data make
+them (a monomial that only one of two sums has keeps them apart unless `frequency_tol >= 1`).
+Data that make sums equal or nearly so are still exact (see below). To merge sums that only
+the data make close, lower with the data as numbers.
+
+The matched rule's nodes are those of the law's Gauss rule with as many nodes as there are
+sums (for `Laplace`, whose rules come in pairs, the next even number), and its weights are
+the Gauss weights plus the least-norm correction that makes them exact, from a pivoted QR.
+That is exact also where sums of phases coincide or nearly do for some
+parameters, and where a Gauss rule with as many nodes is far off (wide distributions, high
+frequencies), up to rounding errors amplified by Σ_j |w_j|. That is about 1 for narrow
+distributions and grows with the phases times the distribution's width: for P gates with
+data in [0, 4π) and σ = 1.5, unlucky data gave Σ_j |w_j| up to 1e6 and errors up to 1e-10,
+where the expansion stays at 1e-15. Laws without a Gauss rule (see below) are not matched.
+
+If the phases and the law's parameters are numbers, the weights are computed here.
+Usually they depend on the parameters, and are solved when the coefficients are evaluated
+(by the generated `coeff_values` or by `SymbolicBackend`), once per parameter vector: a
+pivoted QR of an |F|×|F| complex matrix per matched variable, |F| the number of distinct
+sums, which takes tens of µs for |F| ≈ 10 and about a millisecond for |F| ≈ 80. For a small
+circuit that can cost more than the chains it saves. `frequency_rule=false` turns the rule
+off completely: no sums are counted (`frequency_tol` is not used), nothing is solved at run
+time, and every variable in several gates is expanded or conditioned on as if the rule did
+not exist.
 
 Characteristic functions are written out for `Normal`, `Laplace`, `Cauchy`, `Exponential`,
 `Gamma` and `Chisq`; for any other family with a `Distributions.cf` method, it is called at
@@ -55,8 +115,10 @@ lower_mean(tree, params; gcol=nothing, kwargs...) =
     lower_mean(lower_state(tree, params; gcol=gcol); kwargs...)
 
 """
-    lower_second_moment(tree, params; gcol=nothing, quadrature=40, max_summands=10_000) -> LoweredState
-    lower_second_moment(lowered::LoweredState; quadrature=40, max_summands=10_000) -> LoweredState
+    lower_second_moment(tree, params; gcol=nothing, quadrature=40, max_summands=10_000,
+                        frequency_rule=true, frequency_tol=1e-12) -> LoweredState
+    lower_second_moment(lowered::LoweredState; quadrature=40, max_summands=10_000,
+                        frequency_rule=true, frequency_tol=1e-12) -> LoweredState
 
 The second moment E[ψψ†] of a statevector-like `tree` with random variables, as a state on
 twice the qubits: evolving it gives `v = vec(E[ψψ†])`, and `reshape(v, 2^n, 2^n)` is the
@@ -65,13 +127,17 @@ tree applied to an input state reads `vec(ρ0)` (e.g. `vec(ψ0 * ψ0')`) and ret
 `vec(E[U ρ0 U†])`.
 
 Random variables, expectations and keywords are those of [`lower_mean`](@ref), with
-`E[G ⊗ conj(G)]` in place of a random gate `G`. The tree must have one summand.
+`E[G ⊗ conj(G)]` in place of a random gate `G`. The tree must have one summand. A phase of
+`G ⊗ conj(G)` is the difference of two of `G`'s, so a variable in `r` gates with phases 0
+and `c_i` has 3^r choices, while the distinct sums `Σ k_i c_i` (k_i = -1, 0, 1) may be fewer:
+5^d instead of 9^d for a weight in the gates of `d` features, each in two layers.
 """
 lower_second_moment(tree, params; gcol=nothing, kwargs...) =
     lower_second_moment(lower_state(tree, params; gcol=gcol); kwargs...)
 
-function lower_mean(ls::LoweredState; quadrature::Integer=40, max_summands::Integer=10_000)
-    av = _Averaging(ls, quadrature, max_summands)
+function lower_mean(ls::LoweredState; quadrature::Integer=40, max_summands::Integer=10_000,
+                    frequency_rule::Bool=true, frequency_tol::Real=1e-12)
+    av = _Averaging(ls, quadrature, max_summands; frequency_rule, frequency_tol)
     terms = _Term[]
     for s in ls.summands
         factors = [_Factor(g.qubits, av.slot_matrices[g.slot]) for g in s.gates]
@@ -81,10 +147,11 @@ function lower_mean(ls::LoweredState; quadrature::Integer=40, max_summands::Inte
     return _lower_averaged(av, terms)
 end
 
-function lower_second_moment(ls::LoweredState; quadrature::Integer=40, max_summands::Integer=10_000)
+function lower_second_moment(ls::LoweredState; quadrature::Integer=40, max_summands::Integer=10_000,
+                             frequency_rule::Bool=true, frequency_tol::Real=1e-12)
     length(ls.summands) == 1 || throw(ArgumentError(
         "lower_second_moment needs a state with one summand, got $(length(ls.summands))"))
-    av = _Averaging(ls, quadrature, max_summands)
+    av = _Averaging(ls, quadrature, max_summands; frequency_rule, frequency_tol)
     s, n = only(ls.summands), ls.n
     factors = _doubled(av, _chain_factors(av, s, "lower_second_moment"), n)
     # |k⟩⟨k|, with the bra's index in the high bits
@@ -122,7 +189,10 @@ end
 
 # What averaging one LoweredState works with: the distribution behind every placeholder,
 # the placeholders' order, every slot's matrix (constant, or with placeholders), the
-# keywords, and the report for `averaged`.
+# keywords, and the report for `averaged`. With `frequency_rule` false, _plan never counts
+# distinct frequencies and nothing matches (`frequency_tol` is then unused); `matched` keeps the matched rules made so far,
+# by variable and frequencies, for the summands of a sum (e.g. a derivative) that need the
+# same one, as a rule that is solved at run time comes with a compiled function.
 struct _Averaging
     ls::LoweredState
     laws::Dict{Any, _Law}
@@ -130,11 +200,17 @@ struct _Averaging
     slot_matrices::Vector{Any}
     m::Int
     max_summands::Int
+    frequency_rule::Bool
+    frequency_tol::Float64
+    matched::Dict{Any, Any}
     report::Vector{Pair{Any, Symbol}}
 end
 
-function _Averaging(ls::LoweredState, m::Integer, max_summands::Integer)
+function _Averaging(ls::LoweredState, m::Integer, max_summands::Integer; frequency_rule::Bool=true,
+                    frequency_tol::Real=1e-12)
     m >= 1 || throw(ArgumentError("quadrature needs at least one node, got $(m)"))
+    0 <= frequency_tol < Inf || throw(ArgumentError(
+        "frequency_tol must be a finite number >= 0, got $(frequency_tol)"))
     laws = Dict{Any, _Law}(ph => _law(o) for (o, ph) in zip(ls.opaque, ls.placeholders))
     rank = Dict{Any, Int}(ph => k for (k, ph) in enumerate(ls.placeholders))
     mats = Vector{Any}(undef, length(ls.slot_dims))
@@ -144,7 +220,8 @@ function _Averaging(ls::LoweredState, m::Integer, max_summands::Integer)
     for (k, slot) in enumerate(ls.param_slots)
         mats[slot] = ls.param_entries[k]
     end
-    return _Averaging(ls, laws, rank, mats, Int(m), Int(max_summands), Pair{Any, Symbol}[])
+    return _Averaging(ls, laws, rank, mats, Int(m), Int(max_summands), frequency_rule,
+                      Float64(frequency_tol), Dict{Any, Any}(), Pair{Any, Symbol}[])
 end
 
 function _report!(av::_Averaging, v, how::Symbol)
@@ -215,10 +292,21 @@ function _doubled(av::_Averaging, factors, n)
     return out
 end
 
-# How a chain of factors is averaged: the random variables of every factor and how many
-# factors use each, the factors' components once the shared variables are expanded, the
-# shared variables that are expanded and those conditioned on with their Gauss rules, and the
-# number of chains that makes (a Float64, as it can be astronomically large).
+# How a chain of factors is averaged: the random variables of every factor (`vars`) and how
+# many factors use each (`uses`), the factors' components once the shared variables (those
+# in several factors) are expanded (`comps`), and how every shared variable is averaged
+# (`how`): :expanded; :matched or :conditioned, both conditioned on (`conditioned`), with
+# their rules (`rules`, in the same order). A conditioned variable's rule is a Gauss rule
+# `(nodes, weights)`, a matched one's `(nodes, gauss_weights, frequencies)`, whose weights
+# _matched_rule makes only when the chain is averaged, as they may need a compiled function
+# and a cost estimate (expectations.jl) plans chains it never averages. `nchains` is the
+# number of chains, a Float64 as it can be astronomically large.
+#
+# Per shared variable: if the phases of its gates and the law allow an exact expansion, the
+# matched rule is taken if it is enabled and makes fewer chains than the expansion and at most
+# av.m; else the expansion, if it makes at most av.m chains; else a Gauss rule. With
+# av.frequency_rule false, the frequencies are never counted, and that is the decision of the
+# expansion against the Gauss rule alone.
 function _plan(av::_Averaging, factors)
     vars = [_random_vars(av, f.matrix) for f in factors]
     for (f, vs) in zip(factors, vars)
@@ -231,28 +319,48 @@ function _plan(av::_Averaging, factors)
     end
     shared = sort!([v for (v, k) in uses if k > 1]; by=v -> av.rank[v])
     comps = [[_Component(Dict{Any, Any}(), f.matrix)] for f in factors]
-    expanded, conditioned = Any[], Any[]
+    expanded, conditioned, rules = Any[], Any[], Any[]
+    how = Dict{Any, Symbol}()
     for v in shared
-        push!(_expand!(comps, vars, v, av) ? expanded : conditioned, v)
+        split = _split_phases(comps, vars, v, av)
+        exact = split !== nothing && _exact(av.laws[v], split.quadratic)
+        matched = exact && av.frequency_rule ? _matched_plan(av, v, split) : nothing
+        if matched !== nothing
+            how[v] = :matched
+            push!(conditioned, v)
+            push!(rules, matched)
+        elseif exact && split.growth <= av.m
+            how[v] = :expanded
+            push!(expanded, v)
+            for (i, out) in split.new
+                comps[i] = out
+            end
+        else
+            how[v] = :conditioned
+            push!(conditioned, v)
+            push!(rules, _rule(av, v, "it is in several gates, and neither its exact expansion " *
+                                      "nor a matched rule is available in at most " *
+                                      "quadrature=$(av.m) chains"))
+        end
     end
-    rules = [_rule(av, v, "it is in several gates and its exact expansion is not available " *
-                          "or makes more than quadrature=$(av.m) chains") for v in conditioned]
     nchains = prod((Float64(length(first(r))) for r in rules); init=1.0) *
               prod((Float64(length(c)) for c in comps); init=1.0)
-    return (; vars, uses, shared, comps, expanded, conditioned, rules, nchains)
+    return (; vars, uses, shared, comps, expanded, conditioned, rules, how, nchains)
 end
 
 # Appends the averaged summands of `coeff * factors[end] ⋯ factors[1] |start⟩` to terms.
 function _average_chain!(terms, av::_Averaging, factors, coeff, start, nout)
     isempty(_random_vars(av, coeff)) || throw(ArgumentError(
         "averaging needs coefficients that are not random, got $(coeff)"))
-    (; vars, uses, shared, comps, expanded, conditioned, rules, nchains) = _plan(av, factors)
+    (; vars, uses, shared, comps, expanded, conditioned, rules, how, nchains) = _plan(av, factors)
     for v in shared
-        _report!(av, v, any(isequal(v), expanded) ? :expanded : :conditioned)
+        _report!(av, v, how[v])
     end
     length(terms) + nchains <= av.max_summands || throw(ArgumentError(
         "the averaged state would have $(_count_string(length(terms) + nchains)) summands, " *
         "more than max_summands=$(av.max_summands): lower `quadrature` or raise `max_summands`"))
+    # the weights of the matched rules: numbers, or terms solved at run time
+    rules = [how[v] === :matched ? _matched_rule(av, v, r) : r for (v, r) in zip(conditioned, rules)]
 
     ops = [QCSym.GateOn(nout, f.qubits) for f in factors]
     locals = [Any[v for v in vs if uses[v] == 1] for vs in vars]
@@ -262,7 +370,8 @@ function _average_chain!(terms, av::_Averaging, factors, coeff, start, nout)
              for i in eachindex(factors)]
     for idx in Iterators.product((eachindex(first(r)) for r in rules)...)
         subs = Dict{Any, Any}(v => first(r)[j] for (v, r, j) in zip(conditioned, rules, idx))
-        weight = prod((last(r)[j] for (r, j) in zip(rules, idx)); init=1.0)
+        # _mul, as a matched rule's weights may be expressions
+        weight = foldl((acc, (r, j)) -> _mul(acc, last(r)[j]), zip(rules, idx); init=1.0)
         mats = [fixed[i] !== nothing ? fixed[i] :
                 Any[_average_local(av, _substitute_matrix(c.matrix, subs), locals[i]) for c in comps[i]]
                 for i in eachindex(factors)]
@@ -290,36 +399,39 @@ function _average_chain!(terms, av::_Averaging, factors, coeff, start, nout)
     return terms
 end
 
-# Splits the components of every factor that depends on the shared variable v into terms
-# `M_k exp(i(α_k v² + β_k v))`, if every component allows it, the law gives the expectations
-# of their products exactly, and that multiplies the number of chains by at most av.m. Does
-# nothing and returns false otherwise.
-function _expand!(comps, vars, v, av::_Averaging)
+# The components of every factor that depends on the shared variable v, split into terms
+# `M_k exp(i(α_k v² + β_k v))`: by factor, the components that would replace its own (`new`),
+# the factor by which that multiplies the number of chains (`growth`), whether a phase is
+# quadratic in v (`quadratic`), and, if av.frequency_rule, the distinct phases (α_k, β_k) of
+# every factor over all its components (`keysets`, for the distinct frequencies); nothing if a
+# component is not such a sum or a phase depends on a random variable (the phases end up in
+# the coefficients or the weights, which must not be random). Changes nothing: _plan puts
+# `new` into comps if it expands v.
+function _split_phases(comps, vars, v, av::_Averaging)
     new = Dict{Int, Vector{_Component}}()
+    keysets = Vector{Any}[]
     growth = 1.0
     quadratic = false
     for (i, vs) in enumerate(vars)
         any(isequal(v), vs) || continue
         out = _Component[]
+        seen = Dict{Any, Nothing}()
         for c in comps[i]
             F = _phase_matrix(c.matrix, v)
-            F === nothing && return false
+            F === nothing && return nothing
             for k in _phase_keys(F)
-                # the phases go into the coefficients, which must not be random
-                (isempty(_random_vars(av, k[1])) && isempty(_random_vars(av, k[2]))) || return false
+                (isempty(_random_vars(av, k[1])) && isempty(_random_vars(av, k[2]))) || return nothing
                 quadratic |= !_isexactzero(k[1])
+                av.frequency_rule && (seen[k] = nothing)
                 push!(out, _Component(merge(c.phases, Dict{Any, Any}(v => k)),
                                       _tidy(map(p -> get(p, k, 0), F))))
             end
         end
         growth *= length(out) / length(comps[i])
         new[i] = out
+        av.frequency_rule && push!(keysets, collect(Any, keys(seen)))
     end
-    growth <= av.m && _exact(av.laws[v], quadratic) || return false
-    for (i, out) in new
-        comps[i] = out
-    end
-    return true
+    return (; new, growth, quadratic, keysets)
 end
 
 # M averaged over the variables vs, each only in this gate, one after the other.
@@ -356,6 +468,211 @@ function _rule(av::_Averaging, v, why)
         "rules exist for Normal, Uniform, Exponential and Laplace, for Gamma and Chisq " *
         "with a numeric shape and for Beta with numeric shapes"))
     return r
+end
+
+# --- the matched rule (distinct frequencies) ----------------------------------------
+
+# The plan of v's matched rule from _split_phases' result: `(nodes, gauss_weights,
+# frequencies)`, if its frequencies (the distinct sums of one phase per factor, up to
+# av.frequency_tol) are few enough that its nodes make fewer chains than expanding v and at
+# most av.m, and the law has a Gauss rule; nothing otherwise. The frequencies are counted
+# only up to that bound.
+function _matched_plan(av::_Averaging, v, split)
+    bound = min(split.growth - 1, av.m)
+    F = _distinct_frequencies(split.keysets, bound, av.frequency_tol)
+    F === nothing && return nothing
+    L = av.laws[v]
+    # a Laplace rule has two nodes per Laguerre node, at least |F| in all
+    r = _quadrature(L, L.family === Distributions.Laplace ? cld(length(F), 2) : length(F))
+    r === nothing && return nothing
+    nodes, gauss = r
+    length(nodes) < split.growth && length(nodes) <= av.m || return nothing
+    return (nodes, gauss, F)
+end
+
+# The distinct sums k_1 + ⋯ + k_r of one phase key (α, β) from each of the sets keysets[i],
+# or nothing once there are more than `bound` of them. Sums are compared by their linear
+# forms (_frequency_form: numeric coefficients of monomials in the symbols), not by the
+# values the parameters give them: two are one if every coefficient differs by at most
+# `tol` times the largest magnitude of that coefficient among the sums of this step (0:
+# equal coefficients). A sum stands for those merged into it, and only its own expression is
+# kept. Merging after every factor keeps the sets small; deviations of merged sums can add up
+# over the steps, to about r * tol times the largest coefficient. The number of sums never
+# drops as factors are added, so the bound holds at every step.
+function _distinct_frequencies(keysets, bound, tol)
+    bound >= 1 || return nothing
+    sums = Any[(0, 0)]
+    forms = [Dict{Any, Float64}()]
+    for K in keysets
+        kforms = [_frequency_form(k) for k in K]
+        cands = [(i, j, _add_forms(forms[i], kforms[j])) for i in eachindex(sums) for j in eachindex(K)]
+        scale = Dict{Any, Float64}()
+        for (_, _, form) in cands, (t, c) in form
+            scale[t] = max(get(scale, t, 0.0), abs(c))
+        end
+        # a sum close to another has a close fingerprint, a random-weighted sum of its
+        # coefficients: only those are compared coefficient by coefficient (the slack covers
+        # the rounding of the fingerprints, which add up in Dict order)
+        window = (tol + 64 * eps()) * sum((c * _fingerprint_weight(t) for (t, c) in scale); init=0.0)
+        next, nextforms, prints = Any[], Dict{Any, Float64}[], Float64[]
+        for (i, j, form) in cands
+            fp = _fingerprint(form)
+            any(r -> abs(prints[r] - fp) <= window && _close_forms(nextforms[r], form, scale, tol),
+                eachindex(prints)) && continue
+            k = K[j]
+            push!(next, (_key(_add(sums[i][1], k[1])), _key(_add(sums[i][2], k[2]))))
+            push!(nextforms, form)
+            push!(prints, fp)
+            length(next) > bound && return nothing
+        end
+        sums, forms = next, nextforms
+    end
+    return sums
+end
+
+# A phase key (α, β) as one linear form, the monomials of α tagged 1 and those of β tagged 2.
+function _frequency_form(k)
+    form = Dict{Any, Float64}()
+    for (tag, x) in ((1, k[1]), (2, k[2])), (t, c) in _linear_form(x)
+        form[(tag, t)] = c
+    end
+    return form
+end
+
+_add_forms(a, b) = filter!(p -> !iszero(last(p)), mergewith(+, a, b))
+
+function _close_forms(a, b, scale, tol)
+    for (t, c) in a
+        abs(c - get(b, t, 0.0)) <= tol * scale[t] || return false
+    end
+    for (t, c) in b
+        haskey(a, t) || abs(c) <= tol * scale[t] || return false
+    end
+    return true
+end
+
+_fingerprint_weight(t) = 1 + (hash(t) % UInt(1024)) / 1024
+_fingerprint(form) = sum((c * _fingerprint_weight(t) for (t, c) in form); init=0.0)
+
+# A real expression x as Σ_t c_t t, `Dict(t => c_t)`: numeric coefficients c_t of monomials
+# t, the products of a term's factors that are not constants (1 for a constant term), after
+# `expand` and with constant factors such as `π^2` folded to numbers. So the same value
+# written in two ways, `(π - x1) * x2` and `π * x2 - x1 * x2`, has one form, and forms
+# that differ by rounding, `0.1x1 + 0.2x1` and `0.3x1`, differ by rounding. By construction
+# Σ_t c_t t is x; a term it does not take apart (a quotient `x2 / η`, a non-real constant) is
+# a monomial with coefficient 1.
+function _linear_form(x)
+    form = Dict{Any, Float64}()
+    x = _entry(x)
+    x isa Number || (x = _fold(SymbolicUtils.expand(x)))
+    terms = x isa SymbolicUtils.BasicSymbolic && SymbolicUtils.iscall(x) &&
+            SymbolicUtils.operation(x) === (+) ? SymbolicUtils.arguments(x) : (x,)
+    for term in terms
+        c, t = _coefficient_monomial(_fold(term))
+        form[t] = get(form, t, 0.0) + c
+    end
+    return filter!(p -> !iszero(last(p)), form)
+end
+
+function _coefficient_monomial(term)
+    term isa Real && return Float64(term), 1
+    if term isa SymbolicUtils.BasicSymbolic && SymbolicUtils.iscall(term) &&
+       SymbolicUtils.operation(term) === (*)
+        c, factors = 1.0, Any[]
+        for a in SymbolicUtils.arguments(term)
+            a = _fold(a)
+            a isa Number && !(a isa Real) && return 1.0, term
+            a isa Real ? (c *= a) : push!(factors, a)
+        end
+        isempty(factors) && return c, 1
+        return c, length(factors) == 1 ? only(factors) : _entry(prod(factors))
+    end
+    return 1.0, term
+end
+
+# The nodes and weights of v's matched rule, planned as (nodes, Gauss weights, frequencies):
+# numbers if the frequencies, nodes and expectations are, else, as they depend on symbols,
+# terms that solve for them when they are evaluated (_MatchedWeights). Made once per
+# variable and frequencies (av.matched).
+function _matched_rule(av::_Averaging, v, (nodes, gauss, F))
+    get!(av.matched, (v, F)) do
+        L = av.laws[v]
+        φ = Any[something(_expect_phase(L, f)) for f in F]
+        data = Any[Any[f[1] for f in F]; Any[f[2] for f in F]; nodes; φ]
+        nf, nx = length(F), length(nodes)
+        all(d -> d isa Number, data) && return (nodes, _matched_weights(data, nf, nx, gauss))
+        args = sort!(collect(Any, _free_symbols!(Set{Any}(), data, IdDict())); by=string)
+        values! = _build_values!(data, args)
+        # constant expressions that did not fold to numbers
+        if isempty(args)
+            numbers = zeros(ComplexF64, length(data))
+            values!(numbers, Float64[])
+            return (nodes, _matched_weights(numbers, nf, nx, gauss))
+        end
+        w = _MatchedWeights(values!, nf, nx, Vector{Float64}(gauss))
+        weight(j, part) = SymbolicUtils.term(w, j, part, args...; type=Real,
+                                             shape=SymbolicUtils.ShapeVecT())
+        return (nodes, Any[_complex(weight(j, 1), weight(j, 2)) for j in 1:nx])
+    end
+end
+
+# The weights w_j of the nodes x_j that integrate exp(i(α_f D² + β_f D)) exactly for each of
+# the nf frequencies f: Σ_j w_j exp(i(α_f x_j² + β_f x_j)) = φ_f, the expectations, with
+# data = [α; β; x; φ] (nx nodes). They are the Gauss weights plus the least-norm correction
+# that makes them exact, from a pivoted QR (a rank-revealing least-squares solve like LAPACK's
+# xGELSY). Frequencies that are equal or nearly equal for these parameters make the system
+# singular or nearly so, but their expectations are equal or nearly equal too, so it stays
+# consistent, and its residual, which is what the result's error depends on, stays at
+# rounding level; where the Gauss rule is nearly exact already, the correction is small. The
+# result's error is about eps * Σ_j |w_j| (measured: 2e-15 Σ_j |w_j|): nodes that resolve the
+# frequencies poorly (wide distributions, high frequencies) make large weights, as a square
+# system leaves no freedom to keep them small.
+function _matched_weights(data, nf, nx, gauss)
+    V = Matrix{ComplexF64}(undef, nf, nx)
+    for j in 1:nx, f in 1:nf
+        x = real(data[2nf + j])
+        V[f, j] = cis(real(data[f]) * x^2 + real(data[nf + f]) * x)
+    end
+    φ = ComplexF64[data[2nf + nx + f] for f in 1:nf]
+    r = φ .- V * gauss
+    return gauss .+ LinearAlgebra.qr!(V, LinearAlgebra.ColumnNorm()) \ r
+end
+
+# The weights of a matched rule that depend on symbols, as the operation of the terms
+# `w(j, 1, a...)` and `w(j, 2, a...)`: the real and imaginary part of weight j for the values
+# `a` of the symbols the rule's data depend on (in the order of the terms' arguments), which
+# `data!(out, collect(a))` evaluates to [α; β; x; φ] in `out` (in place: the out-of-place
+# function of build_function builds its array slowly). The weights are solved by the first
+# call for a parameter vector and cached for the calls of the other weights, which
+# coeff_values (or SymbolicBackend) makes for the same vector next; the cache is per task, so
+# that the tasks of a batch evolve! each solve for their own vector. Mutable, so that it is
+# compared and hashed by identity in an expression.
+mutable struct _MatchedWeights{F}
+    const data!::F
+    const nf::Int
+    const nx::Int
+    const gauss::Vector{Float64}
+end
+
+Base.show(io::IO, ::_MatchedWeights) = print(io, "matched_weight")
+# what @register_symbolic would say: a real scalar, also when a substitution that leaves some
+# of its arguments symbolic rebuilds the term
+SymbolicUtils.promote_symtype(::_MatchedWeights, _...) = Real
+SymbolicUtils.promote_shape(::_MatchedWeights, ::SymbolicUtils.ShapeT...) = SymbolicUtils.ShapeVecT()
+
+function (w::_MatchedWeights)(j::Integer, part::Integer, a::Real...)
+    cache = get!(() -> IdDict{Any, Any}(), task_local_storage(), :QCSym_matched_weights)::IdDict{Any, Any}
+    hit = get(cache, w, nothing)
+    if hit === nothing || !isequal(first(hit), a)
+        # one entry per rule; a task that sees many lowered states starts over now and then
+        length(cache) >= 64 && empty!(cache)
+        data = Vector{ComplexF64}(undef, 3w.nf + w.nx)
+        w.data!(data, collect(promote(a...)))
+        hit = (a, _matched_weights(data, w.nf, w.nx, w.gauss))
+        cache[w] = hit
+    end
+    z = last(hit)[j]
+    return part == 1 ? real(z) : imag(z)
 end
 
 # --- matrices of expressions --------------------------------------------------------

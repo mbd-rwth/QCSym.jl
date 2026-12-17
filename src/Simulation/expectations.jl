@@ -42,9 +42,10 @@ end
 
 """
     lower_expectation(tree, params, O; gcol=nothing, ψ0=nothing, method=:auto,
-                      quadrature=40, max_summands=10_000) -> LoweredExpectation
+                      quadrature=40, max_summands=10_000, frequency_rule=true,
+                      frequency_tol=1e-12) -> LoweredExpectation
     lower_expectation(lowered::LoweredState, O; ψ0=nothing, method=:auto, quadrature=40,
-                      max_summands=10_000) -> LoweredExpectation
+                      max_summands=10_000, frequency_rule=true, frequency_tol=1e-12) -> LoweredExpectation
 
 The expectation value E[⟨ψ|O|ψ⟩] of the numeric 2^n × 2^n matrix `O` in the random state ψ of
 `tree`, averaged over its random variables as in [`lower_mean`](@ref). The tree must have one
@@ -63,8 +64,14 @@ There are two ways to compute it, both exact where `lower_mean` is:
   such variables, more chains than there are amplitudes in the two copies.
 
 `method=:auto` cuts where the fewest random variables stay in several gates and takes the way
-with fewer amplitudes to simulate (chains × 2^qubits). `show` reports the choice, and how
-every random variable was averaged.
+with fewer amplitudes to simulate (chains × 2^qubits, the chains as `lower_mean` would make
+them, with the matched rule if `frequency_rule`; the run-time solve of its weights is not
+counted). `show` reports the choice, and how every random variable was averaged.
+`quadrature`, `max_summands`, `frequency_rule` and `frequency_tol` are those of
+[`lower_mean`](@ref). The
+matched rule does not help a weight of a forward-backward circuit in the doubled circuit: its
+two gates there have the phases 0, ±c(x) and 0, ±c(x'), and the 9 sums of these are
+distinct (unless x and x' are the same symbols); that is what `:split` is for.
 """
 lower_expectation(tree, params, O; gcol=nothing, kwargs...) =
     lower_expectation(lower_state(tree, params; gcol=gcol), O; kwargs...)
@@ -79,9 +86,11 @@ end
 
 """
     lower_probability(tree, params; outcome=0, gcol=nothing, ψ0=nothing, method=:auto,
-                      quadrature=40, max_summands=10_000) -> LoweredExpectation
+                      quadrature=40, max_summands=10_000, frequency_rule=true,
+                      frequency_tol=1e-12) -> LoweredExpectation
     lower_probability(lowered::LoweredState; outcome=0, ψ0=nothing, method=:auto,
-                      quadrature=40, max_summands=10_000) -> LoweredExpectation
+                      quadrature=40, max_summands=10_000, frequency_rule=true,
+                      frequency_tol=1e-12) -> LoweredExpectation
 
 The probability E[|⟨outcome|ψ⟩|²] of measuring the basis state `outcome` in the random state
 ψ of `tree`: an index in `0:2^n-1`, qubit 1 the most significant bit, so 0 is |0…0⟩. For a
@@ -141,7 +150,8 @@ end
 
 # `target` is the outcome of a probability (an Int) or the matrix O.
 function _lower_expectation(ls::LoweredState, target; ψ0=nothing, method::Symbol=:auto,
-                            quadrature::Integer=40, max_summands::Integer=10_000)
+                            quadrature::Integer=40, max_summands::Integer=10_000,
+                            frequency_rule::Bool=true, frequency_tol::Real=1e-12)
     method in (:auto, :doubled, :split) || throw(ArgumentError(
         "method must be :auto, :doubled or :split, got :$(method)"))
     length(ls.summands) == 1 || throw(ArgumentError(
@@ -161,7 +171,7 @@ function _lower_expectation(ls::LoweredState, target; ψ0=nothing, method::Symbo
         s0, ρ0 = ls.kets[s.start].index, nothing
     end
 
-    av = _Averaging(ls, quadrature, max_summands)
+    av = _Averaging(ls, quadrature, max_summands; frequency_rule, frequency_tol)
     chain = _chain_factors(av, s, "lower_expectation")
     coeff = _abs2_coeff(ls, s)
     vars = [_random_vars(av, f.matrix) for f in chain]
@@ -225,7 +235,8 @@ function _any_shared(vars)
 end
 
 # The number of amplitudes to simulate for the chain of factors on nout qubits; Inf if it
-# cannot be averaged (a variable with neither an expansion nor a Gauss rule).
+# cannot be averaged (a variable with neither an expansion nor a Gauss rule). _plan counts the
+# nodes of matched rules without making their weights, so this compiles nothing.
 function _cost(av::_Averaging, factors, nout)
     plan = try
         _plan(av, factors)

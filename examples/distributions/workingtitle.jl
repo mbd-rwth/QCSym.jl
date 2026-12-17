@@ -39,119 +39,125 @@ data_in = DataFrames.DataFrame("age" => normalize_to_const(PERIODICITY_P, df[!,"
 data_out = DataFrames.DataFrame("intervention_type" => collect(ifelse(x=="Coffee", 0, 1) for x in df[!,"intervention_type"]))
 data_in = DataFrames.hcat(data_in, data_in; makeunique=true)
 
-#################
-# ZZ feature map kernel: the fidelity c(x, x') = |⟨ψ(x)|ψ(x')⟩|² of the states
-# ψ(x) = U(x)|0…0⟩ of the forward ZZ feature map (add_circuit_zzfeaturemap!), one qubit per
-# input dimension. Every P gate has its own weight: in layer l the P gate on qubit i gets the
-# angle η_p[i, l] x_i, and the P gate on qubit i between the CX gates gets
-# η_zz[i-1, l] (π - x_{i-1})(π - x_i). The weights η_p (num_qubits × num_layers) and η_zz
-# ((num_qubits - 1) × num_layers) are the kernel parameters.
-#################
-
-struct ZZFeatureMapKernel{B<:QCSym.Simulation.AbstractStateBackend}
-    num_qubits::Int
-    num_layers::Int
-    lowered::QCSym.Simulation.LoweredState                # ψ
-    dlowered::Vector{QCSym.Simulation.LoweredState}       # ∂ψ/∂η for η in vcat(vec(η_p), vec(η_zz))
-    backend::B
-
-end
-
-
-function ZZFeatureMapKernel2(num_qubits::Int; num_layers::Int,
-                            backend=QCSym.Simulation.ReferenceBackend())
-    num_qubits >= 2 || throw(ArgumentError("the ZZ feature map needs at least 2 qubits"))
-    data_params = [Symbolics.variable(Symbol("x$i")) for i in 1:num_qubits]
-    η_p = [Symbolics.variable(Symbol("η_p$(i)_$(l)")) for i in 1:num_qubits, l in 1:num_layers]
-    η_zz = [Symbolics.variable(Symbol("η_zz$(i)_$(l)")) for i in 1:num_qubits-1, l in 1:num_layers]
-    weight_params = vcat(vec(η_p), vec(η_zz))
-
-    qc = QCSym.Circuits.QuantumCircuit(name="ZZFeatureMap")
-    qreg = QCSym.Circuits.add_qreg(qc, "q_reg_1", num_qubits)
-    add_circuit_zzfeaturemap!(qc, qreg, num_layers, 1; for_back_config=(true, false))
-    steps_p, _ = get_steps_of_p_and_zz_gates(qc)
-
-    param_gates_P = qc.gatecollection.collections[QCSym.Gates.P_Gate]
-    qubit(pg) = pg.qubits_t[1].index_global
-    dict_to_subs_outer_pars = Dict()
-    for pg in param_gates_P
-        i = qubit(pg)
-        single = pg.step in steps_p
-        # the layer is the rank of the gate's step among the P gates of its kind on its qubit
-        l = count(g -> qubit(g) == i && (g.step in steps_p) == single && g.step <= pg.step, param_gates_P)
-        angle = single ? phi_single(data_params[i], η_p[i, l]) :
-                         phi_double(data_params[i-1], data_params[i], η_zz[i-1, l])
-        dict_to_subs_outer_pars[pg.parameters["λ"]["sym"]] = exp(1im * angle)
-    end
-    dict_to_subsP_syms = Dict(pg.symbol => Symbolics.substitute(pg.symbol, dict_to_subs_outer_pars) for pg in param_gates_P)
-    dict_to_subsP_mats = Dict(pg.symbol => Symbolics.substitute(pg.matrix_alt, dict_to_subs_outer_pars) for pg in param_gates_P)
-    dict_to_subsP_remaining = Dict(v => dict_to_subsP_mats[k] for (k, v) in dict_to_subsP_syms)
-    dict_to_subs_P_derv = Dict(Symbolics.Differential(v.args[1])(v) => StaticArrays.SMatrix{2,2}(Symbolics.derivative(dict_to_subsP_mats[k], v.args[1])) for (k,v) in dict_to_subsP_syms)
-
-    exprtree = SymbolicUtils.substitute(QCSym.Circuits.gcol2tree_chain(qc), dict_to_subs_outer_pars)
-    dexprtrees = []
-    
-    params = vcat(data_params, weight_params)
-    lowered = QCSym.Simulation.lower_state(SymbolicUtils.substitute(exprtree, dict_to_subsP_remaining), params; gcol=qc)
-    dlowered = QCSym.Simulation.LoweredState[]
-    for η in weight_params
-        dexprtree = QCSym.kron_derivative(exprtree, η)
-        dexprtree = SymbolicUtils.substitute(dexprtree, dict_to_subs_P_derv)
-        dexprtree = SymbolicUtils.substitute(dexprtree, dict_to_subsP_remaining)
-        push!(dexprtrees, dexprtree)
-        push!(dlowered, QCSym.Simulation.lower_state(dexprtree, params; gcol=qc))
-    end
-    return ZZFeatureMapKernel(num_qubits, num_layers, lowered, dlowered, backend), exprtree, dexprtrees, qc
-    return ZZFeatureMapKernel(num_qubits, num_layers, lowered, dlowered, backend)
-end
-
-
-
-# writes the parameter sets vcat(x, η) of the lowered states, one per column x of X, into P
-function zz_params!(P, k::ZZFeatureMapKernel, X, η)
-    size(X, 1) == k.num_qubits || throw(DimensionMismatch(
-        "the kernel has $(k.num_qubits) qubits, the inputs $(size(X, 1)) dimensions"))
-    P[1:k.num_qubits, :] .= X
-    P[k.num_qubits+1:end, :] .= η
-    return P
-end
-
-# the weights in the order of the lowered states' parameter vectors
-function zz_weights(k::ZZFeatureMapKernel, η_p, η_zz)
-    size(η_p) == (k.num_qubits, k.num_layers) && size(η_zz) == (k.num_qubits - 1, k.num_layers) ||
-        throw(DimensionMismatch("one weight per P gate: η_p must be $(k.num_qubits)×$(k.num_layers) " *
-                                "and η_zz $(k.num_qubits - 1)×$(k.num_layers), got $(size(η_p)) and $(size(η_zz))"))
-    return vcat(vec(η_p), vec(η_zz))
-end
-
-function get_val_for_sym(s, qc)
-    _a = QCSym.Circuits.s2g(s, qc.gatecollection)
-    if hasfield(typeof(_a), :symbol) && isequal(s, _a.symbol)
-        _g = _a.matrix_numeric
-        return _g
-    end
-    if !isnothing(_a)
-        for (_, p) in _a.parameters
-            if isequal(p["sym"], s)
-                return nothing
-            end
-        end
-        for p in Symbolics.get_variables(_a.symbol)
-            if isequal(p, s)
-                _g = _a.matrix_alt
-                return nothing
-            end
-        end
-    end
-    if isequal(s.name, :I)
-        return StaticArrays.SMatrix{2, 2}([1 0; 0 1])
-    end
-    return nothing
-end
-
 
 X = permutedims(Matrix{Float64}(data_in))
 y = Float64.(data_out[!, "intervention_type"])
+
+
+# U(x')† U(x)|0…0⟩ with the angles of zz_feature_map_tree; the weights are the same in both
+# halves, the backward half takes them from the forward layers in reverse.
+function zz_forward_backward_tree(num_qubits; num_layers)
+    x = [Symbolics.variable(Symbol("x$i")) for i in 1:num_qubits]
+    xp = [Symbolics.variable(Symbol("xp$i")) for i in 1:num_qubits]      # x'
+    η_p = [Symbolics.variable(Symbol("η_p$(i)_$(l)")) for i in 1:num_qubits, l in 1:num_layers]
+    η_zz = [Symbolics.variable(Symbol("η_zz$(i)_$(l)")) for i in 1:num_qubits-1, l in 1:num_layers]
+    qc = QCSym.Circuits.QuantumCircuit(name="ZZFeatureMapKernel")
+    qreg = QCSym.Circuits.add_qreg(qc, "q_reg_1", num_qubits)
+    add_circuit_zzfeaturemap!(qc, qreg, num_layers, 1; for_back_config=(true, true))
+    steps_p, _ = get_steps_of_p_and_zz_gates(qc)
+    last_forward = num_layers * (3num_qubits - 1)        # steps per layer: H, P, 3 per ZZ pair
+    param_gates_P = qc.gatecollection.collections[QCSym.Gates.P_Gate]
+    qubit(pg) = pg.qubits_t[1].index_global
+    kind(pg) = (qubit(pg), pg.step in steps_p, pg.step <= last_forward)
+    angles = Dict()
+    for pg in param_gates_P
+        i, single, forward = kind(pg)
+        rank = count(g -> kind(g) == kind(pg) && g.step <= pg.step, param_gates_P)
+        l = forward ? rank : num_layers - rank + 1
+        data = forward ? x : xp
+        angle = single ? phi_single(data[i], η_p[i, l]) : phi_double(data[i-1], data[i], η_zz[i-1, l])
+        angles[pg.parameters["λ"]["sym"]] = exp((forward ? 1im : -1im) * angle)
+    end
+    tree = SymbolicUtils.substitute(QCSym.Circuits.gcol2tree_chain_ket0(qc), angles; fold=Val(true))
+    return tree, qc, x, xp, vcat(vec(η_p), vec(η_zz))
+end
+
+
+
+d, L = 2, 2
+
+function main(d, L, data_in)
+
+X = permutedims(Matrix{Float64}(data_in))
+Xd = X[1:d, :]                     # one column per sample
+x1 = Xd[:, 1]
+x2 = Xd[:, 2]
+
+
+#μ1, σ1 = fill(1.0, length(zz_η)), fill(0.05, length(zz_η))
+#zz_tree_rw = Symbolics.substitute(zz_tree, Dict(zz_η .=> [Distributions.Normal(m, s) for (m, s) in zip(μ1, σ1)]))
+# ψ(x, η) itself, for the Monte Carlo checks: parameter vectors vcat(x, η)
+#zz_plain = QCSym.Simulation.lower_state(zz_tree, vcat(zz_x, zz_η); gcol=zz_qc)
+# the states ψ for the parameter sets in the columns of P
+#zz_states(P) = QCSym.Simulation.evolve!(zeros(ComplexF64, 2^d, size(P, 2)), zz_plain, P)
+rng = Random.Xoshiro(42)
+num_mc = 20_000                    # Monte Carlo samples
+
+
+fx(mean, stddev, xw) = 1/(sqrt(2*pi*stddev^2)) * exp(-((xw-mean)^2)/2)
+zz_tree, zz_qc, zz_x, zz_xp, zz_η = zz_forward_backward_tree(d; num_layers=L)
+Symbolics.@variables μ_w[1:length(zz_η)] σ_w[1:length(zz_η)] x_w[1:length(zz_η)]
+μ_w, σ_w, x_w = Symbolics.scalarize(μ_w), Symbolics.scalarize(σ_w), Symbolics.scalarize(x_w)
+#zz_tree_rw = Symbolics.substitute(zz_tree, Dict(zz_η .=> [Distributions.Normal(m, s) for (m, s) in zip(μ_w, σ_w)]))
+zz_tree_rw = Symbolics.substitute(zz_tree, Dict(zz_η .=> [fx(m, s, xw) for (m, s, xw) in zip(μ_w, σ_w, x_w)]); fold=Val(true))
+#t_zz = @elapsed kernel_rw = QCSym.Simulation.lower_probability(zz_tree_rw, vcat(zz_x, zz_xp, μ_w, σ_w); gcol=zz_qc)
+t_zz = @elapsed kernel_rw = QCSym.Simulation.lower_state(zz_tree_rw, vcat(zz_x, zz_xp, μ_w, σ_w, x_w); gcol=zz_qc)
+#zz_states(P) = QCSym.Simulation.evolve!(zeros(ComplexF64, 2^d, size(P, 2)), kernel_rw, P)
+println(kernel_rw)
+println("lowering: ", round(t_zz, digits=1), " s")
+
+#zz_states(vcat(zz_x, zz_xp, μ_w, σ_w))
+
+state_symbolic = QCSym.Simulation.evolve(kernel_rw, vcat(zz_x, zz_xp, μ_w, σ_w, x_w); backend=QCSym.Simulation.SymbolicBackend())
+
+return state_symbolic[1], x_w
+end
+
+tree, vars = main(2,2, data_in)
+
+SymbolicIntegration.integrate(Symbolics.wrap(Symbolics.real(Symbolics.simplify(tree))), vars[1]; verbose=true)
+tree
+
+Symbolics.sympy_pythoncall_simplify(Symbolics.wrap(Symbolics.real(tree)))
+
+typeof(tree)
+Symbolics.iscall(tree)
+
+
+
+vars[1]
+
+
+state_symbolic[1]
+
+cf(d)=t -> exp(1im * d.μ * t - 1/2 * d.σ^2 * t^2)
+
+
+cf(Distributions.Normal(μ_w[1], σ_w[1]))(0)
+a = Distributions.Normal(μ_w[1], σ_w[1])
+Distributions.params(a)
+
+a
+
+kb_tree, kb_qc, kb_x, kb_xp, kb_η = zz_forward_backward_tree(d; num_layers=L)
+Symbolics.@variables μ_w[1:length(kb_η)] σ_w[1:length(kb_η)]
+μ_w, σ_w = Symbolics.scalarize(μ_w), Symbolics.scalarize(σ_w)
+kb_tree_rw = Symbolics.substitute(kb_tree, Dict(kb_η .=> [Distributions.Normal(m, s) for (m, s) in zip(μ_w, σ_w)]))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 num_dists = 20
 Symbolics.@variables mymeans[1:num_dists], mystddevs[1:num_dists]
@@ -282,7 +288,7 @@ function zz_feature_map_tree(num_qubits; num_layers)
     return tree, qc, x, vcat(vec(η_p), vec(η_zz))
 end
 
-d, L = 4, 2
+d, L = 3, 2
 zz_tree, zz_qc, zz_x, zz_η = zz_feature_map_tree(d; num_layers=L)
 Xd = X[1:d, :]                     # one column per sample
 # ψ(x, η) itself, for the Monte Carlo checks: parameter vectors vcat(x, η)
@@ -468,7 +474,25 @@ function zz_forward_backward_tree(num_qubits; num_layers)
     return tree, qc, x, xp, vcat(vec(η_p), vec(η_zz))
 end
 
+
+d, L = 9, 2
+X = permutedims(Matrix{Float64}(data_in))
+zz_tree, zz_qc, zz_x, zz_η = zz_feature_map_tree(d; num_layers=L)
+Xd = X[1:d, :]                     # one column per sample
+x1 = Xd[:, 1]
+μ1, σ1 = fill(1.0, length(zz_η)), fill(0.05, length(zz_η))
+zz_tree_rw = Symbolics.substitute(zz_tree, Dict(zz_η .=> [Distributions.Normal(m, s) for (m, s) in zip(μ1, σ1)]))
+# ψ(x, η) itself, for the Monte Carlo checks: parameter vectors vcat(x, η)
+zz_plain = QCSym.Simulation.lower_state(zz_tree, vcat(zz_x, zz_η); gcol=zz_qc)
+# the states ψ for the parameter sets in the columns of P
+zz_states(P) = QCSym.Simulation.evolve!(zeros(ComplexF64, 2^d, size(P, 2)), zz_plain, P)
+rng = Random.Xoshiro(42)
+num_mc = 20_000                    # Monte Carlo samples
+
+
 kb_tree, kb_qc, kb_x, kb_xp, kb_η = zz_forward_backward_tree(d; num_layers=L)
+Symbolics.@variables μ_w[1:length(kb_η)] σ_w[1:length(kb_η)]
+μ_w, σ_w = Symbolics.scalarize(μ_w), Symbolics.scalarize(σ_w)
 kb_tree_rw = Symbolics.substitute(kb_tree, Dict(kb_η .=> [Distributions.Normal(m, s) for (m, s) in zip(μ_w, σ_w)]))
 t_kb = @elapsed kernel_rw = QCSym.Simulation.lower_probability(kb_tree_rw, vcat(kb_x, kb_xp, μ_w, σ_w); gcol=kb_qc)
 println(kernel_rw)
@@ -476,6 +500,9 @@ println("lowering: ", round(t_kb, digits=1), " s")
 
 x2 = Xd[:, 2]
 k12 = QCSym.Simulation.expectation(kernel_rw, vcat(x1, x2, μ1, σ1))
+
+moment_rw = QCSym.Simulation.lower_second_moment(zz_tree_rw, vcat(zz_x, μ1, σ1); gcol=zz_qc)
+expected_density(state, p) = reshape(QCSym.Simulation.evolve(state, p), 2^d, 2^d)
 # Monte Carlo: one draw of the weights for both inputs
 η_mc12 = μ1 .+ σ1 .* randn(rng, length(zz_η), num_mc)
 ψ1_mc, ψ2_mc = zz_states(vcat(repeat(x1, 1, num_mc), η_mc12)), zz_states(vcat(repeat(x2, 1, num_mc), η_mc12))

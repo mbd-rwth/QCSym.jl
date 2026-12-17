@@ -67,7 +67,9 @@ struct LoweredState{FM, FC}
     free::Vector{Any}
     # For the states of lower_mean and lower_second_moment, every random variable they
     # averaged over (the distribution as lower_state found it) and how: :cf, :gaussian,
-    # :quadrature, :expanded or :conditioned. Empty for every other state.
+    # :quadrature, :expanded, :matched (one chain per distinct frequency, exact unless a
+    # frequency_tol above rounding merged close ones; its weights may be solved inside
+    # coeff_values) or :conditioned. Empty for every other state.
     averaged::Vector{Pair{Any, Symbol}}
 end
 

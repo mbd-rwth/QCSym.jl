@@ -622,6 +622,214 @@ end
         @test_logs S.evolve(ld, [q; 0.5; 0.6]; backend=S.SymbolicBackend())
     end
 
+    @testset "moments: the distinct-frequency rule" begin
+        # does a state solve for matched weights at run time?
+        solves(l) = any(l.coeff_exprs) do c
+            walk(x) = x isa SymbolicUtils.BasicSymbolic && SymbolicUtils.iscall(x) &&
+                (SymbolicUtils.operation(x) isa S._MatchedWeights || any(walk, SymbolicUtils.arguments(x)))
+            walk(c)
+        end
+        Symbolics.@variables μ σ
+        N = Distributions.Normal(μ, σ)
+        # Two layers: η1 is in the P gates of both, x_q η1 on qubit q, 2nq gates. E[ψ] expands
+        # into 4^nq chains, but its phases add up to Σ k_q x_q, k_q = 0, 1, 2: 3^nq of them.
+        # E[ψψ†]: 9^nq chains, 5^nq sums (k_q = -2 … 2).
+        qc, x, η, outer = ZZHelpers.zz_circuit(2, 2)
+        ψt = SymbolicUtils.substitute(C.gcol2tree_chain_ket0(qc), outer)
+        td = _subdist(ψt, η[1] => N)
+        params = vcat(x, η[2], [μ, σ])
+        lm = S.lower_mean(td, params; gcol=qc)
+        l2 = S.lower_second_moment(td, params; gcol=qc)
+        @test _how(lm, N) === :matched && length(lm.summands) == 9
+        @test _how(l2, N) === :matched && length(l2.summands) == 25
+        @test occursin("(matched)", sprint(show, lm))
+        @test solves(lm) && solves(l2) && S._is_numeric(lm)
+        # off: what the expansion and the Gauss rule alone make, and nothing solved
+        lmoff = S.lower_mean(td, params; gcol=qc, frequency_rule=false)
+        l2off = S.lower_second_moment(td, params; gcol=qc, frequency_rule=false, quadrature=81)
+        @test _how(lmoff, N) === :expanded && length(lmoff.summands) == 16
+        @test _how(l2off, N) === :expanded && length(l2off.summands) == 81
+        @test !solves(lmoff) && !solves(l2off)
+        l2c = S.lower_second_moment(td, params; gcol=qc, frequency_rule=false)
+        @test _how(l2c, N) === :conditioned && length(l2c.summands) == 40
+        # exact, as the expansion is: also for a wide distribution, where a Gauss rule with as
+        # many nodes is far off. Rounding errors grow with Σ|w_j|, which is O(1) here, but for
+        # some data and wide distributions reaches 1e5 (errors near 1e-10), so the data are fixed.
+        q, ηv = [5.3, 11.2], 0.4
+        for (μv, σv) in ((0.3, 0.35), (1.0, 0.05), (0.5, 1.5))
+            p = [q; ηv; μv; σv]
+            @test isapprox(S.evolve(lm, p), S.evolve(lmoff, p); atol=1e-12)
+            @test isapprox(S.evolve(l2, p), S.evolve(l2off, p); atol=1e-12)
+        end
+        qrand = 4π .* rand(2)
+        @test isapprox(S.evolve(lm, [qrand; ηv; 0.3; 0.35]), S.evolve(lmoff, [qrand; ηv; 0.3; 0.35]); atol=1e-12)
+        ts, ws = _hermite_nodes(0.3, 0.35, 200)
+        lψ = S.lower_state(ψt, vcat(x, η); gcol=qc)
+        rψ, rρ = _averages(lψ, reduce(hcat, [[q; t; ηv] for t in ts]), ws)
+        @test isapprox(S.evolve(lm, [q; ηv; 0.3; 0.35]), rψ; atol=1e-12)
+        @test isapprox(reshape(S.evolve(l2, [q; ηv; 0.3; 0.35]), 4, 4), rρ; atol=1e-12)
+        # data that make sums of phases equal (x1 = x2) or nearly so: singular systems
+        for qq in ([1.3, 1.3], [1.3, 1.3 + 1e-9], [2.0, 4.0])
+            p = [qq; ηv; 0.4; 0.6]
+            @test isapprox(S.evolve(lm, p), S.evolve(lmoff, p); atol=1e-12)
+            @test isapprox(S.evolve(l2, p), S.evolve(l2off, p); atol=1e-12)
+        end
+        # columns on several tasks, each with its own data and law: each solves for its own
+        # (random data with σ up to 1.1: at most 3e-12 off in 1200 draws)
+        P = [4π .* rand(2, 12); rand(1, 12); 0.2 .+ rand(1, 12); 0.1 .+ rand(1, 12)]
+        EP = S.evolve(lm, P; ntasks=4)
+        @test isapprox(EP, reduce(hcat, [S.evolve(lm, P[:, k]) for k in 1:12]); atol=1e-14)
+        @test isapprox(EP, S.evolve(lmoff, P); atol=1e-10)
+        # numbers for the data and the law: the weights are numbers, computed when lowering
+        Nn = Distributions.Normal(0.4, 0.3)
+        ln = S.lower_mean(_subdist(SymbolicUtils.substitute(ψt, Dict(Symbolics.unwrap.(x) .=> q)),
+                                   η[1] => Nn), [η[2]]; gcol=qc)
+        @test _how(ln, Nn) === :matched && !solves(ln)
+        @test isapprox(S.evolve(ln, [ηv]), S.evolve(lm, [q; ηv; 0.4; 0.3]); atol=1e-14)
+        # SymbolicBackend: with numbers, and with μ and σ left symbolic, substituted afterwards
+        p = [q; ηv; 0.4; 0.3]
+        @test isapprox(_numbers(S.evolve(lm, p; backend=S.SymbolicBackend())), S.evolve(lm, p); atol=1e-14)
+        lf = S.lower_mean(td, vcat(x, η[2]); gcol=qc)
+        @test _how(lf, N) === :matched && !S._is_numeric(lf)
+        @test isapprox(_numbers(S.evolve(lf, [q; ηv]; backend=S.SymbolicBackend()), μ => 0.4, σ => 0.3),
+                       S.evolve(lm, p); atol=1e-14)
+        # max_summands counts the nodes; fewer nodes than sums: conditioned after all
+        @test_throws ArgumentError S.lower_mean(td, params; gcol=qc, max_summands=8)
+        l8 = S.lower_mean(td, params; gcol=qc, quadrature=8)
+        @test _how(l8, N) === :conditioned && length(l8.summands) == 8
+
+        # three qubits: 64 choices, 27 sums, so with quadrature=40 exact instead of conditioned
+        qc3, x3, η3, outer3 = ZZHelpers.zz_circuit(3, 2)
+        t3 = _subdist(SymbolicUtils.substitute(C.gcol2tree_chain_ket0(qc3), outer3), η3[1] => N)
+        p3s = vcat(x3, η3[2:3], [μ, σ])
+        l3 = S.lower_mean(t3, p3s; gcol=qc3)
+        l3c = S.lower_mean(t3, p3s; gcol=qc3, frequency_rule=false)
+        l3e = S.lower_mean(t3, p3s; gcol=qc3, frequency_rule=false, quadrature=64)
+        @test _how(l3, N) === :matched && length(l3.summands) == 27
+        @test _how(l3c, N) === :conditioned && _how(l3e, N) === :expanded
+        p3 = [2.1, 7.4, 11.0, 0.3, 0.8, 0.5, 1.5]
+        @test isapprox(S.evolve(l3, p3), S.evolve(l3e, p3); atol=1e-11)
+        @test !isapprox(S.evolve(l3c, p3), S.evolve(l3e, p3); atol=1e-3)
+
+        # quadratic phases of a Normal: the same phase exp(i(a D² + c D)) in three gates, 8
+        # choices but the 4 sums k (a, c), k = 0 … 3 (7 for E[ψψ†], k = -3 … 3)
+        Symbolics.@variables a c ζ m s
+        Hm = SymbolicUtils.Const{SymbolicUtils.SymReal}(ComplexF64[1 1; 1 -1] / sqrt(2))
+        Pm = Any[1 0; 0 Symbolics.unwrap(exp(1im * (a * ζ^2 + c * ζ)))]
+        on1(M, t) = QCSym.:⊙(QCSym.GateOn(1, (1,))(M), t)
+        tq = on1(Pm, on1(Hm, on1(Pm, on1(Hm, on1(Pm, on1(Hm, QCSym.ket0(1)))))))
+        Nq = Distributions.Normal(m, s)
+        tqd = _subdist(tq, ζ => Nq)
+        lq = S.lower_mean(tqd, [a, c, m, s])
+        lq2 = S.lower_second_moment(tqd, [a, c, m, s])
+        @test _how(lq, Nq) === :matched && length(lq.summands) == 4
+        @test _how(lq2, Nq) === :matched && length(lq2.summands) == 7
+        pq = [0.7, 1.9, 0.3, 0.6]
+        @test isapprox(S.evolve(lq, pq), S.evolve(S.lower_mean(tqd, [a, c, m, s]; frequency_rule=false), pq); atol=1e-12)
+        @test isapprox(S.evolve(lq2, pq), S.evolve(S.lower_second_moment(tqd, [a, c, m, s]; frequency_rule=false), pq);
+                       atol=1e-12)
+
+        # other laws: Laplace's rule has pairs of nodes, 10 for 9 sums; Uniform's cf comes from
+        # Distributions.cf at run time
+        for (d, extra, pv) in [(Distributions.Laplace(0.3, 0.4), [], Float64[]),
+                               (Distributions.Exponential(0.6), [], Float64[]),
+                               (Distributions.Uniform(μ, σ), [μ, σ], [-0.2, 0.9])]
+            tl = _subdist(ψt, η[1] => d)
+            l = S.lower_mean(tl, vcat(x, η[2], extra); gcol=qc)
+            loff = S.lower_mean(tl, vcat(x, η[2], extra); gcol=qc, frequency_rule=false)
+            @test _how(l, d) === :matched && length(l.summands) == (d isa Distributions.Laplace ? 10 : 9)
+            @test isapprox(S.evolve(l, [q; ηv; pv]), S.evolve(loff, [q; ηv; pv]); atol=1e-12)
+        end
+
+        # lower_probability and lower_expectation pass it on: P(|00⟩) from the doubled circuit
+        pp = [q; ηv; 0.4; 0.6]
+        ref = real(S.evolve(l2off, pp)[1])
+        lp = S.lower_probability(td, params; gcol=qc, method=:doubled)
+        lpoff = S.lower_probability(td, params; gcol=qc, method=:doubled, frequency_rule=false)
+        @test _how(lp.state, N) === :matched && length(lp.state.summands) == 25
+        @test _how(lpoff.state, N) === :conditioned && !solves(lpoff.state)
+        @test S.expectation(lp, pp) ≈ ref atol=1e-12
+        @test S.lower_probability(td, params; gcol=qc).method === :doubled
+        O = LinearAlgebra.Diagonal([1.0, -1.0, 0.5, 2.0])
+        le = S.lower_expectation(td, params, O; gcol=qc, method=:doubled)
+        @test _how(le.state, N) === :matched
+        @test S.expectation(le, pp) ≈ real(LinearAlgebra.tr(O * reshape(S.evolve(l2off, pp), 4, 4))) atol=1e-12
+
+        # the distinct sums of phase keys, up to a bound
+        keys3 = [Any[(0, 0), (0, 2.0)] for _ in 1:3]
+        @test length(S._distinct_frequencies(keys3, 10, 0.0)) == 4
+        @test S._distinct_frequencies(keys3, 3, 0.0) === nothing
+        @test S._distinct_frequencies(keys3, 0, 0.0) === nothing
+        @test length(S._distinct_frequencies([Any[(0, 0), (0, Symbolics.unwrap(x[1]))],
+                                              Any[(0, 0), (0, Symbolics.unwrap(x[2]))],
+                                              Any[(0, 0), (0, Symbolics.unwrap(x[1] + x[2]))]], 10, 0.0)) == 7
+    end
+
+    @testset "moments: the tolerance for equal sums of phases" begin
+        U = Symbolics.unwrap
+        Symbolics.@variables c ζ m s y1 y2 w
+        # linear forms: the same value written two ways is one form; rounding stays rounding
+        f1 = S._linear_form(U((π - y1) * (π - y2) * w))
+        f2 = S._linear_form(U(w * (π^2 - π * y1 - π * y2 + y1 * y2)))
+        @test length(f1) == 4 && all(isapprox(f1[t], get(f2, t, NaN); rtol=1e-15) for t in keys(f1))
+        @test S._linear_form(U(0.1y1 + 0.2y1))[U(y1)] == 0.1 + 0.2
+        @test S._linear_form(0) == Dict() && S._linear_form(2.5) == Dict(1 => 2.5)
+        @test S._linear_form(U(y2 / w + 3)) == Dict(1 => 3.0, U(y2 / w) => 1.0)
+        # numbers and symbols that differ by rounding: 0.1 + 0.2 is 0.3 up to the tolerance
+        num = [Any[(0, 0), (0, a)] for a in (0.1, 0.2, 0.3)]
+        sym = [Any[(0, 0), (0, U(a * y1))] for a in (0.1, 0.2, 0.3)]
+        for keys in (num, sym)
+            @test length(S._distinct_frequencies(keys, 100, 0.0)) == 8
+            @test length(S._distinct_frequencies(keys, 100, 1e-12)) == 7
+        end
+        # two ways of writing one value are one sum, also at tolerance 0
+        two = [Any[(0, 0), (0, U((π - y1) * (π - y2)))], Any[(0, 0), (0, U(π^2 - π * y1 - π * y2 + y1 * y2))]]
+        @test length(S._distinct_frequencies(two, 100, 0.0)) == 3
+        # close but different: merged only with a tolerance that large, relative to the
+        # largest sum (3.003): 0, ≈1, ≈2, ≈3
+        near = [Any[(0, 0), (0, a)] for a in (1.0, 1.001, 1.002)]
+        @test length(S._distinct_frequencies(near, 100, 1e-12)) == 8
+        @test length(S._distinct_frequencies(near, 100, 1e-2)) == 4
+        # a monomial that only one of two sums has keeps them apart (unless tol >= 1): how far
+        # apart they are depends on the data
+        @test length(S._distinct_frequencies([Any[(0, 0), (0, U(y1))], Any[(0, 0), (0, U(1.0000001y1 + 1e-9y2))]],
+                                             100, 1e-12)) == 4
+
+        # end to end: H and P(exp(i a_k c ζ)) three times on one qubit, ζ ~ Normal(m, s)
+        Hm = SymbolicUtils.Const{SymbolicUtils.SymReal}(ComplexF64[1 1; 1 -1] / sqrt(2))
+        on1(M, t) = QCSym.:⊙(QCSym.GateOn(1, (1,))(M), t)
+        Pa(a) = Any[1 0; 0 U(exp(1im * a * c * ζ))]
+        chain(a) = on1(Pa(a[3]), on1(Hm, on1(Pa(a[2]), on1(Hm, on1(Pa(a[1]), on1(Hm, QCSym.ket0(1)))))))
+        N = Distributions.Normal(m, s)
+        ps = ([1.3, 0.4, 0.5], [7.0, 1.0, 0.3], [20.0, 0.2, 0.1])
+        t123 = _subdist(chain((0.1, 0.2, 0.3)), ζ => N)
+        exact = S.lower_mean(t123, [c, m, s]; frequency_rule=false)
+        l0 = S.lower_mean(t123, [c, m, s]; frequency_tol=0)
+        ld = S.lower_mean(t123, [c, m, s])
+        @test _how(exact, N) === :expanded && length(exact.summands) == 8
+        @test _how(l0, N) === :expanded && length(l0.summands) == 8
+        @test _how(ld, N) === :matched && length(ld.summands) == 7
+        @test all(p -> isapprox(S.evolve(ld, p), S.evolve(exact, p); atol=1e-14), ps)
+        l2 = S.lower_second_moment(t123, [c, m, s])
+        l2e = S.lower_second_moment(t123, [c, m, s]; frequency_rule=false)
+        # differences of 0.1, 0.2, 0.3 in three gates: -0.6 … 0.6 in steps of 0.1, 13 sums of 27
+        @test _how(l2, N) === :matched && length(l2.summands) == 13
+        @test all(p -> isapprox(S.evolve(l2, p), S.evolve(l2e, p); atol=1e-14), ps)
+        # close angles: a large tolerance merges them, approximately; the default does not
+        tnear = _subdist(chain((1.0, 1.001, 1.002)), ζ => N)
+        exactn = S.lower_mean(tnear, [c, m, s]; frequency_rule=false)
+        @test length(S.lower_mean(tnear, [c, m, s]).summands) == 8
+        lt = S.lower_mean(tnear, [c, m, s]; frequency_tol=1e-2)
+        @test _how(lt, N) === :matched && length(lt.summands) == 4
+        errs = [maximum(abs, S.evolve(lt, p) - S.evolve(exactn, p)) for p in ps]
+        @test 1e-6 < maximum(errs) < 2e-2
+        # through lower_probability (at tolerance 0 only sums equal as floats are one), and its check
+        @test 13 < length(S.lower_probability(t123, [c, m, s]; frequency_tol=0, method=:doubled).state.summands) < 27
+        @test length(S.lower_probability(t123, [c, m, s]; method=:doubled).state.summands) == 13
+        @test_throws ArgumentError S.lower_mean(t123, [c, m, s]; frequency_tol=-1)
+        @test_throws ArgumentError S.lower_mean(t123, [c, m, s]; frequency_tol=Inf)
+    end
+
     @testset "expectation values: a forward-backward circuit" begin
         qc, x, xp, w, outer = _forward_backward(2)
         ψt = SymbolicUtils.substitute(C.gcol2tree_chain_ket0(qc), outer)
